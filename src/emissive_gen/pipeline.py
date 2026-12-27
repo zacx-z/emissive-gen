@@ -1,0 +1,329 @@
+"""End-to-end orchestrator: Blender render rig -> ComfyUI generation -> extraction -> Blender bake -> post.
+
+The orchestrator never imports ``bpy``; it drives the Blender scripts as
+sub-processes and exchanges data through the working directory::
+
+    <work_dir>/
+        rig.json                 camera rig + normalisation (Stage 1)
+        views/<view>_<pass>.png  albedo / depth / normal / id (+ <view>_depth.exr)
+        gen/<view>_raw.png       raw diffusion output per view (+ <view>_mask.png with SAM)
+        emissive/<view>.png      isolated emissive view images (Stage 3)
+        bake_manifest.json       view -> emissive image mapping consumed by the bake
+        bake/                    raw float bakes, island masks, coverage, bake.json (Stage 4)
+        output/                  final 16-bit PNG / EXR maps + result.json (Stage 5)
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from typing import Any, Dict, Optional, Sequence
+
+from . import __version__
+from .blender import find_blender, blender_version, run_blender
+from .comfy.backends import ComfyBackend, GenerationBackend, MockBackend, ViewInputs
+from .comfy.client import ComfyClient, ComfyUIError
+from .gemini import GeminiBackend, GeminiClient, GeminiError, silhouette_from_depth
+from .config import PipelineConfig
+from .extract import extract_emissive
+from .imageio import read_png, resize, write_png16
+from .postprocess import process_object
+from .util import get_logger, stage, write_json
+
+
+class PipelineError(RuntimeError):
+    pass
+
+
+class Pipeline:
+    def __init__(self, cfg: PipelineConfig):
+        self.cfg = cfg
+        self.work_dir = os.path.abspath(cfg.work_dir)
+        self.views_dir = os.path.join(self.work_dir, "views")
+        self.gen_dir = os.path.join(self.work_dir, "gen")
+        self.emissive_dir = os.path.join(self.work_dir, "emissive")
+        self.bake_dir = os.path.join(self.work_dir, "bake")
+        self.output_dir = os.path.abspath(cfg.resolved_output_dir)
+        self.rig_path = os.path.join(self.work_dir, "rig.json")
+        self.manifest_path = os.path.join(self.work_dir, "bake_manifest.json")
+        self.bake_json_path = os.path.join(self.bake_dir, "bake.json")
+        self.result_path = os.path.join(self.output_dir, "result.json")
+        self.log = get_logger()
+
+    # ------------------------------------------------------------------ helpers
+    def _ensure(self, *dirs: str) -> None:
+        for d in dirs:
+            os.makedirs(d, exist_ok=True)
+
+    def _load_rig(self) -> dict:
+        if not os.path.exists(self.rig_path):
+            raise PipelineError(f"{self.rig_path} not found - run the 'render' stage first")
+        with open(self.rig_path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def _blender_log(self, name: str) -> str:
+        return os.path.join(self.work_dir, "logs", f"{name}.log")
+
+    def make_backend(self) -> GenerationBackend:
+        cfg = self.cfg
+        if cfg.backend == "mock":
+            return MockBackend(direct=cfg.mock_direct)
+        if cfg.backend == "gemini":
+            client = GeminiClient(cfg.gemini_api_key, cfg.gemini_base_url, timeout=min(cfg.timeout, 600.0), max_retries=cfg.gemini.max_retries)
+            client.model = cfg.gemini.model
+            return GeminiBackend(client, cfg.gemini, density=cfg.density)
+        client = ComfyClient(cfg.comfy_url, timeout=30.0)
+        return ComfyBackend(client, cfg.graph, use_sam=cfg.use_sam, timeout=cfg.timeout, generation_size=(cfg.gen_res, cfg.gen_res) if cfg.gen_res else None)
+
+    # ------------------------------------------------------------------ doctor
+    def doctor(self) -> dict:
+        report: Dict[str, Any] = {"version": __version__, "ok": True, "checks": []}
+
+        def check(name: str, ok: bool, detail: str = ""):
+            report["checks"].append({"name": name, "ok": ok, "detail": detail})
+            if not ok:
+                report["ok"] = False
+            self.log.info(f"  [{'ok' if ok else 'FAIL'}] {name}: {detail}")
+
+        try:
+            exe = find_blender(self.cfg.blender)
+            check("blender", True, f"{exe} (version {blender_version(exe)})")
+        except Exception as exc:
+            check("blender", False, str(exc))
+        try:
+            import numpy, cv2, PIL  # noqa: F401
+            check("python deps", True, f"numpy {numpy.__version__}, opencv {cv2.__version__}, pillow {PIL.__version__}")
+        except ImportError as exc:
+            check("python deps", False, str(exc))
+        try:
+            import OpenEXR  # noqa: F401
+            check("openexr", True, f"OpenEXR {OpenEXR.__version__}")
+        except ImportError as exc:
+            check("openexr", False, str(exc))
+        try:
+            import websocket  # noqa: F401
+            check("websocket-client", True, "websocket progress streaming available")
+        except ImportError:
+            check("websocket-client", True, "not installed; history polling will be used instead")
+
+        if self.cfg.backend == "mock":
+            check("backend", True, "mock (no ComfyUI required)")
+        elif self.cfg.backend == "gemini":
+            try:
+                client = GeminiClient(self.cfg.gemini_api_key, self.cfg.gemini_base_url, timeout=30.0)
+                key = client.api_key
+                check("gemini key", True, f"{key[:6]}...{key[-4:]} (len {len(key)})" if len(key) > 12 else "set")
+                models = client.image_models()
+                check("gemini models", True, f"image models for this key: {models}" if models else "no image models listed for this key")
+                model = self.cfg.gemini.model
+                check("gemini model", (not models) or model in models, f"{model}" + ("" if not models or model in models else f" not in list -> use --gemini-model {models[0] if models else '<id>'}"))
+                client.model = model
+                problems = GeminiBackend(client, self.cfg.gemini).preflight()
+                for pr in problems:
+                    check("gemini preflight", False, pr)
+            except GeminiError as exc:
+                check("gemini", False, str(exc))
+        else:
+            try:
+                client = ComfyClient(self.cfg.comfy_url, timeout=10.0)
+                stats = client.ping()
+                sysinfo = stats.get("system", {})
+                devs = ", ".join(f"{d.get('name')} ({int(d.get('vram_total', 0)) // (1 << 20)} MB)" for d in stats.get("devices", []))
+                check("comfyui", True, f"{self.cfg.comfy_url} comfyui {stats.get('system', {}).get('comfyui_version')} torch {sysinfo.get('torch_version')} -> {devs}")
+                backend = ComfyBackend(client, self.cfg.graph, use_sam=self.cfg.use_sam, generation_size=(self.cfg.gen_res, self.cfg.gen_res) if self.cfg.gen_res else None)
+                problems = backend.preflight(need_normal=bool(self.cfg.graph.secondary_controlnet), need_style=bool(self.cfg.style_ref), need_sam=self.cfg.use_sam)
+                check("comfy graph", not problems, "all nodes and inputs available" if not problems else "\n      ".join(problems))
+            except ComfyUIError as exc:
+                check("comfyui", False, str(exc))
+        return report
+
+    # ------------------------------------------------------------------ Stage 1
+    def render(self) -> dict:
+        cfg = self.cfg
+        self._ensure(self.work_dir, self.views_dir, os.path.dirname(self._blender_log("render")))
+        if not cfg.input or not os.path.exists(cfg.input):
+            raise PipelineError(f"Input asset not found: {cfg.input}")
+        args = ["--input", os.path.abspath(cfg.input), "--output-dir", self.work_dir, "--views", cfg.views,
+                "--projection", cfg.projection, "--view-res", cfg.view_res, "--padding", cfg.padding, "--uv-mode", cfg.uv_mode,
+                "--engine", cfg.engine, "--device", cfg.device, "--passes", cfg.passes, "--normal-space", cfg.normal_space,
+                "--depth-invert", "on" if cfg.depth_invert else "off", "--adaptive", "on" if cfg.adaptive else "off",
+                "--min-coverage", cfg.min_coverage, "--coverage-gain", cfg.coverage_gain, "--coverage-samples", cfg.coverage_samples]
+        if cfg.uv_layer:
+            args += ["--uv-layer", cfg.uv_layer]
+        if cfg.save_blend:
+            args.append("--save-blend")
+        run_blender("render", args, blender=cfg.blender, factory_startup=cfg.factory_startup, log_path=self._blender_log("render"))
+        return self._load_rig()
+
+    # ------------------------------------------------------------------ Stage 2+3
+    def generate(self, only_views: Optional[Sequence[str]] = None) -> dict:
+        cfg = self.cfg
+        rig = self._load_rig()
+        self._ensure(self.gen_dir, self.emissive_dir)
+        backend = self.make_backend()
+        if cfg.backend != "mock":
+            problems = backend.preflight(need_normal=bool(cfg.graph.secondary_controlnet), need_style=bool(cfg.style_ref), need_sam=cfg.use_sam)
+            if problems:
+                raise PipelineError(f"{cfg.backend} preflight failed:\n - " + "\n - ".join(problems))
+        views = [v for v in rig["views"] if not only_views or v["name"] in only_views]
+        if not views:
+            raise PipelineError("No views to generate (check rig.json / --views)")
+        target_res = cfg.gen_res or int(rig.get("view_res", cfg.view_res))
+        prompt = cfg.final_prompt()
+        results: Dict[str, Any] = {}
+        # merge with an existing manifest so partial re-runs keep other views
+        manifest = {"views": {}}
+        if os.path.exists(self.manifest_path):
+            with open(self.manifest_path, "r", encoding="utf-8") as fh:
+                manifest = json.load(fh)
+        for i, v in enumerate(views):
+            name = v["name"]
+            files = v["files"]
+            t0 = time.time()
+            self.log.info(f"[{i + 1}/{len(views)}] view '{name}'")
+            inputs = ViewInputs(name=name, color_png=os.path.join(self.work_dir, files["color"]),
+                                depth_png=os.path.join(self.work_dir, files.get("depth", "")) if files.get("depth") else self._depth_png_from_exr(v),
+                                depth_exr=os.path.join(self.work_dir, files["depth_exr"]) if files.get("depth_exr") else None,
+                                normal_png=os.path.join(self.work_dir, files["normal"]) if files.get("normal") else None)
+            seed = cfg.graph.seed + i if not only_views else cfg.graph.seed + [x["name"] for x in rig["views"]].index(name)
+
+            def progress(value, maximum, node, _name=name):
+                if value >= 0:
+                    self.log.info(f"   [{_name}] sampling {value}/{maximum}")
+                else:
+                    self.log.debug(f"   [{_name}] executing node {node}")
+
+            style_ref = cfg.style_ref
+            if cfg.backend == "gemini" and cfg.gemini_consistency and results:
+                # pass the first generated emissive pass as a style/motif reference for cross-view consistency
+                first = next(iter(results.values()))
+                first_png = os.path.join(self.work_dir, first["emissive"])
+                ref8 = self._reference_copy(first_png, name)
+                style_ref = [style_ref, ref8] if style_ref else [ref8]
+            gen = backend.generate(inputs, self.gen_dir, prompt, cfg.negative_prompt, style_ref, seed, on_progress=progress)
+            raw = read_png(gen.raw_png)
+            if raw.shape[:2] != (target_res, target_res):
+                raw = resize(raw, target_res, target_res)
+            # Direct backends (Gemini 'emissive' mode) return only the glow; others are differenced against the albedo.
+            base = None if gen.direct else read_png(inputs.color_png)
+            mask = read_png(gen.mask_png)[..., 0] if gen.mask_png else None
+            if cfg.silhouette_mask:
+                sil = silhouette_from_depth(inputs.depth_exr, target_res, target_res)
+                if sil is not None:
+                    mask = sil if mask is None else mask * sil
+            emissive, stats = extract_emissive(raw, base, cfg.extract, mask)
+            out_png = write_png16(os.path.join(self.emissive_dir, f"{name}.png"), emissive)
+            manifest["views"][name] = os.path.relpath(out_png, self.work_dir)
+            results[name] = {"raw": os.path.relpath(gen.raw_png, self.work_dir), "mask": os.path.relpath(gen.mask_png, self.work_dir) if gen.mask_png else None,
+                             "emissive": os.path.relpath(out_png, self.work_dir), "seconds": round(time.time() - t0, 1), "stats": stats,
+                             "prompt_id": gen.prompt_id, "direct": gen.direct, "info": gen.info}
+            self.log.info(f"   [{name}] emissive: {stats['nonzero_fraction']:.1%} non-black, extraction in {time.time() - t0:.1f}s")
+        write_json(self.manifest_path, manifest)
+        write_json(os.path.join(self.gen_dir, "generation.json"), {"backend": backend.name, "prompt": prompt, "views": results})
+        return results
+
+    def _reference_copy(self, emissive_png16: str, view_name: str) -> str:
+        """8-bit sRGB copy of an emissive pass, usable as an image-model reference."""
+        from .imageio import read_png, write_png8
+        out = os.path.join(self.gen_dir, f"{view_name}_style_ref.png")
+        write_png8(out, read_png(emissive_png16))
+        return out
+
+    def _depth_png_from_exr(self, view: dict) -> str:
+        from .imageio import read_exr_gray, write_png8
+        exr = os.path.join(self.work_dir, view["files"]["depth_exr"])
+        out = os.path.join(self.views_dir, f"{view['name']}_depth.png")
+        write_png8(out, 1.0 - read_exr_gray(exr))  # near = bright
+        return out
+
+    # ------------------------------------------------------------------ Stage 4
+    def bake(self) -> dict:
+        cfg = self.cfg
+        self._load_rig()
+        self._ensure(self.bake_dir)
+        if not os.path.exists(self.manifest_path):
+            raise PipelineError(f"{self.manifest_path} not found - run the 'generate' stage first")
+        args = ["--input", os.path.abspath(cfg.input), "--rig", self.rig_path, "--manifest", self.manifest_path,
+                "--output-dir", self.bake_dir, "--resolution", cfg.texture_resolution, "--gamma", cfg.gamma,
+                "--depth-epsilon", cfg.depth_epsilon, "--device", cfg.bake_device, "--bake-samples", cfg.bake_samples,
+                "--coverage-res", cfg.coverage_res, "--seam-samples", cfg.seam_samples]
+        if cfg.uv_layer:
+            args += ["--uv-layer", cfg.uv_layer]
+        if cfg.save_blend:
+            args.append("--save-blend")
+        run_blender("bake", args, blender=cfg.blender, factory_startup=cfg.factory_startup, log_path=self._blender_log("bake"))
+        with open(self.bake_json_path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    # ------------------------------------------------------------------ Stage 5
+    def post(self) -> dict:
+        cfg = self.cfg
+        rig = self._load_rig()
+        if not os.path.exists(self.bake_json_path):
+            raise PipelineError(f"{self.bake_json_path} not found - run the 'bake' stage first")
+        with open(self.bake_json_path, "r", encoding="utf-8") as fh:
+            bake = json.load(fh)
+        self._ensure(self.output_dir)
+        asset_id = rig.get("asset_id") or cfg.resolved_asset_id
+        objects: Dict[str, Any] = {}
+        for name, info in bake["objects"].items():
+            single = len(bake["objects"]) == 1
+            res = process_object(name, os.path.join(self.bake_dir, info["raw_npy"]), os.path.join(self.bake_dir, info["island_png"]),
+                                 self.output_dir, cfg.post, coverage_npy=os.path.join(self.bake_dir, info["coverage_npy"]) if info.get("coverage_npy") else None,
+                                 seam_pairs=info.get("seam_pairs"), bake_info=info, asset_id=asset_id)
+            if single:
+                # rename single-object outputs to <asset>_emissive.png/.exr (design §6.2)
+                res = self._rename_single(res, name, asset_id)
+            objects[name] = {"emissive_map": res.emissive_png, "emissive_exr": res.emissive_exr, "preview": res.preview_png,
+                             "metadata": res.metadata, "qa": res.qa}
+            self.log.info(f"[{name}] wrote {os.path.basename(res.emissive_png or res.emissive_exr)} "
+                          f"({res.metadata['non_zero_pixel_percentage']}% non-zero, {res.qa['black_fraction']:.1%} black)")
+        first = next(iter(objects.values()))
+        result = {
+            "asset_id": asset_id,
+            "status": "success",
+            "outputs": {"emissive_map": first["emissive_map"], "emissive_exr_hdr": first["emissive_exr"], "metadata": first["metadata"],
+                        "objects": objects},
+            "qa": {k: v["qa"] for k, v in objects.items()},
+            "views": [v["name"] for v in rig["views"]],
+            "pipeline_version": __version__,
+        }
+        return result
+
+    def _rename_single(self, res, obj_name: str, asset_id: str):
+        from .postprocess import ObjectResult
+        out = ObjectResult(obj_name)
+        for attr, ext in (("emissive_png", ".png"), ("emissive_exr", ".exr"), ("preview_png", "_preview.png")):
+            src = getattr(res, attr)
+            if src and os.path.exists(src):
+                dst = os.path.join(self.output_dir, f"{asset_id}_emissive{ext}")
+                if os.path.abspath(src) != os.path.abspath(dst):
+                    os.replace(src, dst)
+                setattr(out, attr, dst)
+        out.metadata, out.qa = res.metadata, res.qa
+        return out
+
+    # ------------------------------------------------------------------ full run
+    def run(self, stages: Sequence[str] = ("render", "generate", "bake", "post"), write_result: bool = True) -> dict:
+        cfg = self.cfg
+        self._ensure(self.work_dir, os.path.dirname(self._blender_log("run")))
+        t0 = time.time()
+        self.log.info(f"emissive-gen {__version__} | asset={cfg.input or '-'} | work_dir={self.work_dir} | backend={cfg.backend}")
+        if "render" in stages:
+            with stage("Stage 1/5  Blender multi-view render rig", self.log):
+                rig = self.render()
+                cov = rig.get("coverage", {})
+                self.log.info(f"   {len(rig['views'])} views, coverage: {cov}")
+        if "generate" in stages:
+            with stage(f"Stage 2-3/5  generation ({cfg.backend}) + emissive extraction", self.log):
+                self.generate()
+        if "bake" in stages:
+            with stage("Stage 4/5  Blender reprojection & Cycles bake", self.log):
+                self.bake()
+        with stage("Stage 5/5  post-processing & export", self.log):
+            result = self.post()
+        result["execution_time_seconds"] = round(time.time() - t0, 1)
+        if write_result:
+            write_json(self.result_path, result)
+            self.log.info(f"result: {self.result_path} ({result['execution_time_seconds']}s)")
+        return result

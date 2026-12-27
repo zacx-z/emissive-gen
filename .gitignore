@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+dist/
+build/
+emissive_work/
+batch_out/
+*.npy
+*.exr
+.pytest_cache/
+.gemini_key
+.env

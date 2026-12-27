@@ -1,0 +1,6 @@
+numpy>=1.24
+opencv-python-headless>=4.8
+Pillow>=10.0
+requests>=2.28
+websocket-client>=1.6
+OpenEXR>=3.1

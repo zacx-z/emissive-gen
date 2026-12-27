@@ -1,0 +1,201 @@
+# emissive-gen — Automated Emissive Texture Map Generator
+
+A zero-touch CLI pipeline that takes an arbitrary 3D asset (`.fbx`, `.obj`, `.glb/.gltf`, `.blend`, …)
+and produces a production-ready **emissive (glow) texture map** with a pure black baseline,
+UV-seam-safe bleed and 16-bit / HDR export.
+
+It is a hybrid of two engines (see [`docs/design.md`](docs/design.md)):
+
+| Stage | Engine | What happens |
+| --- | --- | --- |
+| 1. Render rig | Blender (`bpy`) | Normalise asset → unit box, Smart-UV fallback, tight multi-view camera rig (6 axis + adaptive diagonals), unlit passes: albedo, depth (EXR), normals, object/material ID |
+| 2. Graph synthesis | Python | Per-view ComfyUI API graph: img2img from the albedo view, depth ControlNet, optional normal ControlNet, IP-Adapter style reference, optional GroundingDINO+SAM |
+| 3. Extraction | numpy/OpenCV | `D = max(0, gen − α·base)`, soft-knee black clamping (§5.3), SAM masking → per-view emissive images |
+| 4. Bake | Blender (Cycles) | Camera reprojection with depth-buffer occlusion culling + angle-weighted multi-view blending, baked to the asset's UV map (`type='EMIT'`) |
+| 5. Post | numpy/OpenCV | UV-island masking, gutter bleed (jump-flood dilation), 16-bit PNG + 32-bit EXR export, QA metrics & `result.json` |
+
+```
++------------------+     render passes      +----------------------+
+|  Blender (bpy)   | ---------------------> |  ComfyUI API server  |
+| camera rig, bake | <--------------------- |  ControlNet, SAM,    |
+|                  |   isolated emissive    |  diffusion sampling  |
++------------------+      views             +----------------------+
+```
+
+## Installation
+
+```bash
+# Python 3.10+ and Blender 4.2+ on your machine (or BLENDER_PATH=/path/to/blender)
+pip install -e .                 # or: uv pip install -e .
+emissive doctor                  # checks Blender, Python deps, ComfyUI, nodes & model files
+```
+
+Optional: run `python -m ComfyUI` locally (default `http://127.0.0.1:8188`) with an SDXL checkpoint, a
+depth ControlNet and, optionally, IP-Adapter Plus (ComfyUI_IPAdapter_plus) and SAM/GroundingDINO models.
+`emissive doctor --checkpoint ... --controlnet ...` validates that the files exist on the server.
+
+## Quick start
+
+```bash
+emissive run assets/mech.glb --output-dir out/mech \
+    --prompt "cyberpunk luminescent circuit panels, neon cyan LED conduits, glowing warning runes" \
+    --style-ref styles/neon_cyber_reference.png \
+    --texture-resolution 4096 --views 10
+```
+
+Outputs (`out/mech/output/`): `mech_emissive.png` (16-bit), `mech_emissive.exr` (32-bit linear),
+`mech_emissive_preview.png`, and `result.json`:
+
+```json
+{
+  "asset_id": "mech", "status": "success", "execution_time_seconds": 114.5,
+  "outputs": {
+    "emissive_map": ".../mech_emissive.png", "emissive_exr_hdr": ".../mech_emissive.exr",
+    "metadata": {"dimensions": [4096, 4096], "bit_depth": 16, "channels": "RGB",
+                 "non_zero_pixel_percentage": 14.8, "max_luminance_normalized": 1.0}
+  },
+  "qa": {"mech": {"black_fraction": 0.93, "seam_variance": 0.04, "warnings": []}}
+}
+```
+
+Batch mode runs every design-§6.1 spec file in a directory: `emissive batch specs/ --work-root batch_out`.
+
+### Stages can be run separately
+
+```bash
+emissive render  asset.glb --work-dir work --views auto --view-res 1024   # -> work/rig.json, work/views/*
+emissive generate            --work-dir work --prompt "bioluminescent alien veins" --sam
+emissive bake                --work-dir work --texture-resolution 4096
+emissive post                --work-dir work --bleed 16 --normalize
+```
+
+`emissive graph --view front --validate` prints the exact ComfyUI graph and checks it against the server.
+
+### Hosted Gemini models instead of ComfyUI ("Nano Banana")
+
+If you don't want to run ComfyUI or download models, use Google's hosted image models with an API key:
+
+```bash
+export GEMINI_API_KEY=...            # or --gemini-api-key / --gemini-key-file .gemini_key (also read automatically from ./.gemini_key)
+emissive doctor --backend gemini     # lists the image models your key can use
+emissive run assets/mech.glb --backend gemini --gemini-model gemini-3.1-flash-image \
+    --prompt "cyberpunk cyan circuitry" --density sparse --output-dir out/mech
+```
+
+Models seen on a typical key: `gemini-3-pro-image-preview` (Nano Banana Pro, best detail, ~2 min/view),
+`gemini-3.1-flash-image` / `-preview` and `gemini-2.5-flash-image` (much faster, ~30-60 s/view).
+
+Each view sends the unlit albedo + depth + normal passes (plus the `--style-ref` image, if any) to the
+model with an instruction. Two modes:
+
+* `--gemini-mode emissive` (default): the model paints **only the glowing elements on pure black** in the
+  exact framing of the albedo view. No difference extraction is needed; the result is clamped, masked to the
+  object silhouette and baked.
+* `--gemini-mode repaint`: the model re-renders the object with glow added; the glow is then isolated by
+  differencing against the albedo like the ComfyUI path.
+
+Because hosted models have no ControlNet lock, the backend checks every returned image against the depth
+silhouette (fraction of glow outside the object / silhouette IoU) and automatically retries once with a
+stricter instruction quoting the measured drift (`--max-spill`, default 0.15; `--min-iou`, default 0.6).
+After the first view, its emissive pass is sent as an extra reference image so the remaining views keep the
+same palette and motifs (`--no-consistency` disables that). `--gemini-inputs color,depth` trims the
+reference images for models that accept fewer inputs; `--gemini-image-size 2K|4K` requests higher output on
+Nano Banana Pro.
+
+Hosted models tend to be generous with glow: `--density sparse` produces the most selective, most
+"emissive-like" maps (mostly black with targeted light); `moderate`/`dense` add circuitry over more of the
+surface. The model also likes rim-lighting the silhouette edge, which after reprojection reads as glowing
+edges on the mesh.
+
+### No GPU? Try the mock backend
+
+`--backend mock` paints synthetic neon strokes on the albedo views instead of calling ComfyUI, so the
+whole Blender/bake/post chain can be exercised offline:
+
+```bash
+emissive run examples/assets/test_pod.glb --backend mock --view-res 512 --texture-resolution 1024 --output-dir /tmp/pod
+```
+
+## Key options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--views auto\|6\|10\|14` | `auto` | Axis views; `auto` adds diagonals until ray-cast surface coverage ≥ `--min-coverage` (only if they gain ≥ `--coverage-gain`, so enclosed geometry never triggers extra views) |
+| `--projection ortho\|perspective` | `ortho` | Camera type of the rig |
+| `--view-res` / `--gen-res` | 1024 | View render size / diffusion size |
+| `--uv-mode keep\|smart\|force` | `smart` | Smart UV Project when UVs are missing |
+| `--backend comfy\|gemini\|mock` | `comfy` | Generation backend (`gemini` = hosted Nano Banana models, needs `GEMINI_API_KEY`) |
+| `--gemini-model`, `--gemini-mode emissive\|repaint`, `--gemini-inputs` | gemini-3-pro-image-preview, emissive, color,depth,normal | Gemini backend |
+| `--comfy-url` | `http://127.0.0.1:8188` | ComfyUI API |
+| `--checkpoint`, `--controlnet`, `--model-family sdxl\|flux` | SDXL defaults | Model files present on the server |
+| `--controlnet-strength` | 0.85 | Depth ControlNet strength |
+| `--secondary-controlnet` | – | Optional normal/lineart ControlNet using the normal pass |
+| `--style-ref IMG` | – | IP-Adapter style reference |
+| `--sam` | off | GroundingDINO + SAM mask of "glowing lights" (`--sam-prompt`, `--sam-threshold`) |
+| `--denoise`, `--steps`, `--cfg`, `--seed` | 0.65, 25, 7.0, 42 | Sampler |
+| `--clamp-mode knee\|hard`, `--tau-low`, `--tau-high` | knee, 0.05, 0.12 | Black-level clamping of the extracted glow |
+| `--texture-resolution` | 2048 | Final map size (4096 for production) |
+| `--gamma` | 2.0 | Grazing-angle weight exponent for multi-view blending |
+| `--depth-epsilon` | 0.01 | Occlusion tolerance (fraction of the camera clip range) |
+| `--bleed` | 16 px | UV gutter dilation |
+| `--normalize`, `--png-encoding srgb\|linear`, `--formats png16,exr` | off, srgb, both | Export |
+| `--seam-blend R` | 0 | Feather glowing UV seams (pull both sides toward their mean) when `seam_variance` is high |
+| `--spec spec.json` | – | Load the design §6.1 input specification; flags override it |
+
+Environment: `BLENDER_PATH` (Blender executable), `COMFY_URL` (default ComfyUI URL), `GEMINI_API_KEY` (or `GOOGLE_API_KEY`). Requests to a
+loopback ComfyUI bypass system HTTP proxies; set `EMISSIVE_TRUST_ENV=1` to force proxy use.
+
+Run `emissive run --help` for the full list.
+
+## How the bake works (Stage 4)
+
+For every view *i* a shader node group projects the surface point into that camera's image using the
+exact camera matrix/FOV recorded in `rig.json`. A fragment receives view *i*'s emissive colour with weight
+
+```
+W_i = visible_i · max(0, n · to_camera_i)^γ
+visible_i = depth_fragment ≤ depth_buffer_i(u, v) + ε   (depth-buffer occlusion test; background pixels count as hidden)
+color     = Σ W_i · emissive_i(u_i, v_i) / Σ W_i
+```
+
+Back faces and anything behind the visible surface from a camera get zero weight, so glow never bleeds
+through walls or onto the reverse side of panels, and overlapping views blend smoothly by grazing angle.
+
+## QA (design §7)
+
+`result.json` reports per object: `black_fraction` (should be ≥ 70%), `non_zero_pixel_percentage`,
+`faint_fraction` (haze below τ), `seam_variance` (mean relative luminance difference across UV seams that
+carry glow) and `zero_coverage_fraction` (texels no camera can see). Thresholds are configurable and
+violations appear in `warnings`.
+
+## Project layout
+
+```
+src/emissive_gen/
+  cli.py               argparse CLI (doctor / run / render / generate / bake / post / batch / graph)
+  config.py            PipelineConfig + §6.1 spec loading
+  pipeline.py          orchestrator (stage sequencing, working-directory contracts, result.json)
+  blender.py           locates Blender, runs the bpy scripts headless with streamed logs
+  blender/render_rig.py   Stage 1 (bpy)      blender/bake_engine.py  Stage 4 (bpy)
+  blender/_bl_common.py   shared bpy helpers  blender/make_test_asset.py  sample asset
+  comfy/client.py      ComfyUI REST + WebSocket client (upload, queue, progress, history, download)
+  comfy/graph_builder.py  graph synthesis + validation against /object_info
+  comfy/backends.py    ComfyBackend, MockBackend (offline)
+  extract.py           Stage 3 maths      postprocess.py  Stage 5      imageio.py  PNG/EXR/numpy
+```
+
+## Development
+
+```bash
+uv venv .venv --python 3.13 && uv pip install --python .venv/bin/python -e .[dev]
+.venv/bin/pytest -m "not blender"     # fast unit tests
+.venv/bin/pytest                      # includes end-to-end tests (needs Blender)
+```
+
+The Blender-side scripts live in `src/emissive_gen/blender/` and can be run directly:
+`blender --background --factory-startup --python src/emissive_gen/blender/render_rig.py -- --input x.glb --output-dir work`.
+
+## Docker
+
+`Dockerfile` builds a CUDA runtime image with Blender and the CLI (mount ComfyUI's model directory, or run
+ComfyUI as a separate container and point `--comfy-url` at it).

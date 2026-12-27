@@ -1,0 +1,10 @@
+{
+  "asset_id": "asset_mech_042",
+  "mesh_file": "../assets/test_pod.glb",
+  "texture_resolution": 4096,
+  "style_prompt": "cyberpunk luminescent circuit panels, neon cyan LED conduits, glowing warning runes, sci-fi engine glow",
+  "negative_prompt": "diffuse lighting, sunlit, day, rusty iron, wood, biological",
+  "style_reference_image": "styles/neon_cyber_reference.png",
+  "density_target": "moderate",
+  "view_count": 6
+}
