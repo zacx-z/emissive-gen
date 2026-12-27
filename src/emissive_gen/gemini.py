@@ -72,7 +72,9 @@ class GeminiParams:
     max_retries: int = 3
     min_iou: float = 0.6                        # repaint mode: silhouette IoU below this triggers a retry
     max_spill: float = 0.15                     # emissive mode: fraction of glow outside the object silhouette
+    drop_misaligned: bool = True                # emissive: discard a view whose glow never aligns with the silhouette
     plan: bool = True                           # emissive mode: ask a vision model what emits light in each view first
+    plan_votes: int = 5                         # majority vote over N independent planning calls (the small model is noisy)
     planner_model: str = "gemini-3.5-flash-lite"     # cheap text/vision model used for the per-view planning call
 
 
@@ -203,10 +205,10 @@ class GeminiClient:
 
 
 PLAN_INSTRUCTION = """You are planning an emissive (glow) texture pass for the 3D asset shown in this unlit orthographic render.
-Look at THIS view only and list the parts that are light-emitting or are plausible places for lights given the geometry and decoration you can actually see: screens/displays, signs/marquees, lamps, LEDs, indicator lights, backlit buttons, illuminated slots or vents, glowing seams at real edges or recesses.
-Be strict and literal: plain flat surfaces with no feature of their own (a blank back panel, a plain underside plate, a plain side sheet) have NOTHING to light. Never invent a screen, sign, logo, button or control panel that this view does not show.
-If nothing here should emit light, reply with exactly: NONE
-Otherwise reply with one short line naming the elements and roughly where they are (for example "glowing screen in the upper centre, backlit buttons on the shelf below"). No other text."""
+Look at THIS view only. List the parts that are light-emitting or are plausible places for a light in a game art pass: screens/displays, illuminated signs/marquees/light boxes, lamps, LEDs and indicator lights, light strips, backlit buttons and control panels, illuminated slots, coin doors or vents that are real features of this shape. Small lights count too.
+Only name a light source if THIS view shows its illuminated face: a glassy, bright, colourful or framed panel that is clearly meant to be looked at. A flat plain panel, the plain housing or back of a box, a bare rear structure, a plain underside or a plain side sheet is NOT a light source - even if it has seams, vents, dials or trim. Never invent a screen, sign, logo or control panel that this view does not show.
+If this view only shows plain panels or structure with no clear light source, reply with exactly: NONE
+Otherwise reply with one short line naming the elements and roughly where they are (for example "glowing screen in the upper centre, small backlit buttons on the shelf below"). No other text."""
 
 
 class GeminiBackend:
@@ -285,11 +287,22 @@ class GeminiBackend:
         style_refs = [r for r in style_refs if r]
         plan_text, plan_usage = None, {}
         if self.params.plan and self.params.mode == "emissive" and view.color_png and os.path.exists(view.color_png):
-            try:
-                plan_text, plan_usage = self.client.generate_text(
-                    self.params.planner_model, PLAN_INSTRUCTION, [self._read(view.color_png)])
-            except GeminiError as exc:
-                logger.warning(f"[{view.name}] view planning failed ({exc}); generating without it")
+            votes, usages = [], []
+            for _ in range(max(1, int(self.params.plan_votes))):
+                try:
+                    txt, u = self.client.generate_text(self.params.planner_model, PLAN_INSTRUCTION, [self._read(view.color_png)])
+                    votes.append(txt or "")
+                    usages.append(u or {})
+                except GeminiError as exc:
+                    logger.warning(f"[{view.name}] view planning failed ({exc}); generating without it")
+                    break
+            plan_usage = add_usage(*usages, count_images=False)
+            yes = [t for t in votes if t and not t.strip().upper().startswith("NONE")]
+            if votes and len(yes) * 2 > len(votes):
+                plan_text = max(yes, key=len)          # majority says something emits light: use the fullest list
+            elif votes:
+                plan_text = "NONE"
+                logger.info(f"   [{view.name}] plan: NONE ({len(votes) - len(yes)}/{len(votes)} votes)")
         if plan_text and plan_text.strip().upper().startswith("NONE"):
             # nothing in this view should emit light: no image call, emissive pass is pure black
             h, w = read_png(view.color_png).shape[:2] if view.color_png and os.path.exists(view.color_png) else (1024, 1024)
@@ -325,10 +338,17 @@ class GeminiBackend:
         if on_progress:
             on_progress(1, 1, view.name)
         usage_total = add_usage(*attempts)
+        dropped = bool(not ok and self.params.drop_misaligned and self.params.mode == "emissive" and metric != "unavailable")
+        if dropped:
+            logger.warning(f"   [{view.name}] glow is still misaligned after retry ({metric}={score:.3f}); "
+                           f"discarding this view (its emissive pass will be black)")
+            raw = np.zeros_like(raw)
+            raw_png = write_png8(os.path.join(out_dir, f"{view.name}_raw.png"), raw)
         return GenerationResult(view.name, raw_png, None, time.time() - t0, None,
                                 {"backend": "gemini", "model": self.params.model, "framing_metric": metric, "framing_score": round(score, 4),
-                                 "framing_ok": bool(ok), "usage": usage_total, "usage_attempts": attempts, "model_text": model_text,
-                                 "plan": plan_text, "planner": self.params.planner_model, "planner_usage": plan_usage},
+                                 "framing_ok": bool(ok), "dropped": dropped, "usage": usage_total, "usage_attempts": attempts,
+                                 "model_text": model_text, "plan": plan_text, "planner": self.params.planner_model,
+                                 "planner_usage": plan_usage},
                                 direct=self.params.mode == "emissive")
 
 
@@ -342,10 +362,15 @@ GEMINI_PRICING = {
 }
 
 
-def add_usage(*usages: dict) -> dict:
-    """Sum usageMetadata dicts across API calls (numeric fields only, nested details merged)."""
-    out: dict = {"images": len([u for u in usages if u])}
-    for u in usages:
+def add_usage(*usages: dict, count_images: bool = True) -> dict:
+    """Sum usageMetadata dicts across API calls (numeric fields only, nested details merged).
+
+    ``count_images`` treats every usage dict as one generated image (image calls); pass False when
+    summing planner-call usages or already-summed results.
+    """
+    valid = [u for u in usages if u]
+    out: dict = {"images": len(valid)} if count_images else {}
+    for u in valid:
         for k, v in (u or {}).items():
             if isinstance(v, (int, float)):
                 out[k] = out.get(k, 0) + v

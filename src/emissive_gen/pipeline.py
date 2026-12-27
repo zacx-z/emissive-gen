@@ -230,9 +230,10 @@ class Pipeline:
         from .gemini import add_usage, estimate_cost
         infos = [r.get("info") or {} for r in results.values()]
         usages = [i.get("usage") for i in infos if i.get("usage")]
+        usages += [i.get("planner_usage") for i in infos if i.get("planner_usage")]
         if not usages:
             return {}
-        usage = add_usage(*usages)
+        usage = add_usage(*usages, count_images=False)
         model = next((i.get("model") for i in infos if i.get("model")), None)
         cost = estimate_cost(usage, model) if model else None
         self.log.info(f"   usage: {usage.get('images')} images, {usage.get('promptTokenCount', 0)} prompt tokens, "
@@ -337,7 +338,7 @@ class Pipeline:
             "outputs": {"emissive_map": first["emissive_map"], "emissive_exr_hdr": first["emissive_exr"], "metadata": first["metadata"],
                         "objects": objects},
             "qa": {k: v["qa"] for k, v in objects.items()},
-            "views": [v["name"] for v in rig["views"]],
+            "views": bake.get("views") or [v["name"] for v in rig["views"]],
             "pipeline_version": __version__,
         }
         return result

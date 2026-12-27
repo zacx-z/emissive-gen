@@ -72,7 +72,8 @@ def _add_generate(p: argparse.ArgumentParser) -> None:
     g.add_argument("--no-silhouette-mask", action="store_true", help="Do not restrict per-view glow to the object silhouette")
     g.add_argument("--no-view-plan", action="store_true",
                    help="Gemini: skip the per-view vision planning call (it decides which views have anything to light)")
-    g.add_argument("--gemini-planner-model", default=None, help="Text/vision model for the planning call (default gemini-2.5-flash)")
+    g.add_argument("--gemini-planner-model", default=None, help="Text/vision model for the planning call (default gemini-3.5-flash-lite)")
+    g.add_argument("--gemini-plan-votes", type=int, default=None, help="Planning calls per view, majority vote (default 5)")
     g.add_argument("--no-consistency", action="store_true",
                    help="Gemini: do not use the first generated view as a style reference for the remaining views")
     g.add_argument("--gemini-key-file", default=None, help="File containing the Gemini API key (e.g. .gemini_key)")
@@ -192,6 +193,8 @@ def config_from_args(args: argparse.Namespace, sub: str) -> PipelineConfig:
         gem["max_spill"] = d["max_spill"]
     if d.get("gemini_planner_model") is not None:
         gem["planner_model"] = d["gemini_planner_model"]
+    if d.get("gemini_plan_votes") is not None:
+        gem["plan_votes"] = d["gemini_plan_votes"]
     if gem:
         overrides["gemini"] = gem
     if d.get("no_silhouette_mask"):

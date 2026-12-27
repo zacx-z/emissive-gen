@@ -111,9 +111,11 @@ edges on the mesh.
 (`--gemini-planner-model`, default `gemini-3.5-flash-lite`) is asked what in *that view* should emit light
 ("glowing screen in the upper centre, backlit buttons on the shelf below"). Its answer goes into the image
 prompt, and a view it calls `NONE` — a blank back panel, a plain underside — is skipped entirely (emissive
-pass = black, no image call). This is what keeps hosted models from decorating plain surfaces, and it saves
-most of the cost on assets with only one or two interesting sides. The planner is a small text model, so a
-sentence or two of judgement remains with the image model.
+pass = black, no image call). The small model is noisy on borderline views, so each view is planned
+`--gemini-plan-votes` times (default 5) and the majority wins; the calls are cheap (≈1¢ per asset).
+This is what keeps hosted models from decorating plain surfaces, and it cuts most of the cost on assets with
+only one or two interesting sides. If a view's glow still does not fit inside the silhouette after the
+retry, the view is discarded instead of baking a clipped rim (`--gemini-drop-misaligned` is on by default).
 
 **Cost.** Each call's `usageMetadata` is summed into `gen/generation.json` (`usage`,
 `estimated_cost_usd` for models in `GEMINI_PRICING`) and `result.json` (`generation`). Typical 1K-view
