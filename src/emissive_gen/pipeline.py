@@ -79,7 +79,7 @@ class Pipeline:
         if cfg.backend == "gemini":
             client = GeminiClient(cfg.gemini_api_key, cfg.gemini_base_url, timeout=min(cfg.timeout, 600.0), max_retries=cfg.gemini.max_retries)
             client.model = cfg.gemini.model
-            return GeminiBackend(client, cfg.gemini, density=cfg.density)
+            return GeminiBackend(client, cfg.gemini_params, density=cfg.density)
         client = ComfyClient(cfg.comfy_url, timeout=30.0)
         return ComfyBackend(client, cfg.graph, use_sam=cfg.use_sam, timeout=cfg.timeout, generation_size=(cfg.gen_res, cfg.gen_res) if cfg.gen_res else None)
 
@@ -126,7 +126,7 @@ class Pipeline:
                 model = self.cfg.gemini.model
                 check("gemini model", (not models) or model in models, f"{model}" + ("" if not models or model in models else f" not in list -> use --gemini-model {models[0] if models else '<id>'}"))
                 client.model = model
-                problems = GeminiBackend(client, self.cfg.gemini).preflight()
+                problems = GeminiBackend(client, self.cfg.gemini_params).preflight()
                 for pr in problems:
                     check("gemini preflight", False, pr)
             except GeminiError as exc:
@@ -250,8 +250,9 @@ class Pipeline:
 
     def export_glb(self, emissive_png: Optional[str] = None, out_glb: Optional[str] = None,
                    strength: Optional[float] = None, object_maps: Optional[Dict[str, Any]] = None,
-                   uv_mode: Optional[str] = None) -> dict:
-        """Attach baked emissive map(s) to the source asset's materials and export a self-contained GLB.
+                   uv_mode: Optional[str] = None, external: Optional[bool] = None, map_dir: Optional[str] = None,
+                   map_name: Optional[str] = None, texcoord: Optional[int] = None) -> dict:
+        """Attach baked emissive map(s) to the source asset's materials and export a GLB.
 
         ``emissive_png`` wires one map into every material. ``object_maps`` (``{object: png}`` or
         ``{object: {"png": ..., "uv_layer": ...}}``, as :meth:`post` records) wires each mesh object's
@@ -260,14 +261,51 @@ class Pipeline:
         discovered in the output directory (``result.json`` / ``bake/bake.json``, else the single
         ``*_emissive.png``). ``uv_mode`` (default: the render rig's) is how the export regenerates UVs the
         pipeline created for objects whose source has none.
+
+        Two ways out (``external``, default from ``cfg.glb_external_maps``):
+
+        * embedded (Blender): the asset is re-imported and re-exported as a self-contained GLB --
+          nodes are renamed (``Mesh_0``), vertices re-split, every texture embedded.
+        * ``external``: the source GLB's JSON chunk is edited in place (``glb_attach``), the maps are
+          written as PNG files in ``map_dir`` (default: next to the output GLB) and referenced by
+          relative URI. BIN chunk byte-identical, node names / vertex split / existing images kept.
+          ``.glb`` input only; ``map_name`` is a ``{asset}``/``{object}`` file-name template and
+          ``texcoord`` forces the UV set (default: inferred from the bake's UV layer).
         """
         cfg = self.cfg
         strength = cfg.emission_strength if strength is None else strength
+        if external is None:
+            external = bool(cfg.glb_external_maps)
+        map_dir = map_dir if map_dir is not None else cfg.glb_map_dir
+        map_name = map_name or cfg.glb_map_name
+        texcoord = texcoord if texcoord is not None else cfg.glb_texcoord
         if not emissive_png and not object_maps:
             emissive_png, object_maps = self._find_emissive_maps()
         if not out_glb:
             stem = os.path.splitext(os.path.basename(cfg.input or "asset"))[0]
             out_glb = os.path.join(self.output_dir, f"{stem}_emissive.glb")
+        maps = self._resolve_maps(emissive_png, object_maps)
+        if external:
+            return self._export_glb_external(maps, out_glb, strength, map_dir, map_name, texcoord)
+        return self._export_glb_embedded(maps, out_glb, strength, uv_mode)
+
+    def _resolve_maps(self, emissive_png: Optional[str], object_maps: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        """``{object: {"png": abs 16-bit PNG, "uv_layer": ...}}`` -- one map under the key ``None``, or per-object maps."""
+        if object_maps:
+            maps = {}
+            for name, entry in object_maps.items():
+                png = entry if isinstance(entry, str) else (entry.get("png") or entry.get("emissive_map"))
+                if not png or not os.path.exists(png):
+                    raise PipelineError(f"emissive map for object '{name}' not found: {png}")
+                maps[name] = {"png": os.path.abspath(png), "uv_layer": None if isinstance(entry, str) else entry.get("uv_layer")}
+            return maps
+        if not emissive_png or not os.path.exists(emissive_png):
+            raise PipelineError(f"emissive map not found: {emissive_png}")
+        return {None: {"png": os.path.abspath(emissive_png), "uv_layer": self.cfg.uv_layer}}
+
+    def _export_glb_embedded(self, maps: Dict[str, Dict[str, Any]], out_glb: str, strength: float, uv_mode: Optional[str]) -> dict:
+        """Blender path: re-import the asset, wire the maps, export a self-contained GLB."""
+        cfg = self.cfg
         from .imageio import read_png, write_png8
         self._ensure(self.work_dir, os.path.dirname(self._blender_log("export_glb")))
         report = os.path.join(self.work_dir, "export_glb.json")
@@ -275,27 +313,21 @@ class Pipeline:
             os.remove(report)
         args = ["--input", os.path.abspath(cfg.input), "--output", os.path.abspath(out_glb),
                 "--strength", str(strength), "--report", report]
-        if object_maps:
+        if None not in maps:
             # one 8-bit sRGB copy per object (glTF emissiveTexture is 8-bit sRGB)
             tex_dir = os.path.join(self.work_dir, "emissive_glb_8bit")
             self._ensure(tex_dir)
-            maps = {}
-            for name, entry in object_maps.items():
-                png = entry if isinstance(entry, str) else (entry.get("png") or entry.get("emissive_map"))
-                if not png or not os.path.exists(png):
-                    raise PipelineError(f"emissive map for object '{name}' not found: {png}")
+            for name, entry in maps.items():
                 tex8 = os.path.join(tex_dir, _safe_filename(name) + ".png")
-                write_png8(tex8, read_png(png))
-                maps[name] = {"png": tex8, "uv_layer": None if isinstance(entry, str) else entry.get("uv_layer")}
+                write_png8(tex8, read_png(entry["png"]))
+                entry["png"] = tex8
             maps_json = write_json(os.path.join(self.work_dir, "emissive_glb_maps.json"), maps)
             args += ["--object-maps", maps_json, "--uv-mode", self._uv_mode(uv_mode)]
             if cfg.uv_layer:
                 args += ["--uv-layer", cfg.uv_layer]
         else:
-            if not os.path.exists(emissive_png):
-                raise PipelineError(f"emissive map not found: {emissive_png}")
             tex8 = os.path.join(self.work_dir, "emissive_glb_8bit.png")
-            write_png8(tex8, read_png(emissive_png))
+            write_png8(tex8, read_png(maps[None]["png"]))
             args += ["--emissive", tex8]
             if cfg.uv_layer:
                 args += ["--uv-layer", cfg.uv_layer]
@@ -306,9 +338,75 @@ class Pipeline:
             raise BlenderError("GLB export produced no report; see the export_glb Blender log")
         with open(report, "r", encoding="utf-8") as fh:
             info = json.load(fh)
-        self.log.info(f"   GLB: {out_glb} ({info['bytes'] / 1e6:.2f} MB, {info.get('images', 1)} emissive texture(s), "
+        self.log.info(f"   GLB: {out_glb} ({info['bytes'] / 1e6:.2f} MB, {info.get('images', 1)} emissive texture(s) embedded, "
                       f"strength {strength})")
         return info
+
+    def _export_glb_external(self, maps: Dict[str, Dict[str, Any]], out_glb: str, strength: float,
+                             map_dir: Optional[str], map_name: Optional[str], texcoord: Optional[int]) -> dict:
+        """Edit the source GLB's JSON chunk: external map files + emissive on the materials, BIN untouched."""
+        from .imageio import read_png, write_png8
+        from .glb_attach import GlbError, attach_emissive, mesh_object_names, read_glb, relative_uri, write_glb
+        cfg = self.cfg
+        if not cfg.input.lower().endswith(".glb"):
+            raise PipelineError(f"--external-maps edits the source GLB's JSON chunk instead of a Blender round-trip, so it needs a"
+                                f" .glb input (got {os.path.basename(cfg.input)!r}); use the embedded export for other formats")
+        try:
+            gltf, binary = read_glb(cfg.input)
+        except (GlbError, OSError, ValueError) as exc:
+            raise PipelineError(str(exc)) from exc
+        out_glb = os.path.abspath(out_glb)
+        map_dir = os.path.abspath(map_dir or os.path.dirname(out_glb) or ".")
+        self._ensure(map_dir)
+        asset = _safe_filename(cfg.resolved_asset_id)
+
+        def write_map(png: str, stem: str) -> str:
+            path = os.path.join(map_dir, stem + ".png")
+            write_png8(path, read_png(png))  # glTF emissiveTexture is 8-bit sRGB
+            return relative_uri(path, os.path.dirname(out_glb))
+
+        uris = {}
+        if None in maps:  # one map for every mesh node: one file, one URI, no material splitting
+            entry = maps[None]
+            template = map_name or "{asset}_emissive"
+            if "{object}" in template:
+                raise PipelineError(f"--map-name {template!r} uses {{object}} but there is a single shared map; drop it or pass per-object maps")
+            try:
+                stem = _safe_filename(template.format(asset=asset))
+            except (KeyError, IndexError, ValueError) as exc:
+                raise PipelineError(f"--map-name {template!r}: use only the placeholder {{asset}} ({exc})") from exc
+            uri = write_map(entry["png"], stem)
+            uris = {name: {"uri": uri, "uv_layer": entry.get("uv_layer")} for name in mesh_object_names(gltf)}
+        else:
+            multi = len(maps) > 1
+            template = map_name or ("{asset}_{object}_emissive" if multi else "{asset}_emissive")
+            used = {}
+            for name, entry in maps.items():
+                try:
+                    stem = _safe_filename(template.format(asset=asset, object=_safe_filename(name)))
+                except (KeyError, IndexError, ValueError) as exc:
+                    raise PipelineError(f"--map-name {template!r}: use only the placeholders {{asset}} and {{object}} ({exc})") from exc
+                if stem in used:
+                    raise PipelineError(f"--map-name {template!r} gives the same file for objects {used[stem]!r} and {name!r}; add {{object}}")
+                used[stem] = name
+                uris[name] = {"uri": write_map(entry["png"], stem), "uv_layer": entry.get("uv_layer")}
+        try:
+            gltf, report = attach_emissive(gltf, uris, strength, texcoord)
+        except GlbError as exc:
+            raise PipelineError(f"--external-maps: {exc}") from exc
+        size = write_glb(out_glb, gltf, binary)
+        for name, reason in report["skipped"].items():
+            self.log.warning(f"   [{name}] {reason}")
+        if report["missing"]:
+            self.log.warning(f"   no mesh node for mapped objects {report['missing']}")
+        for src, dst in report["split_materials"].items():
+            self.log.info(f"   split material {src!r} (shared between objects with different maps) -> {', '.join(dst)}")
+        for src, dst in report["split_meshes"].items():
+            self.log.info(f"   split mesh {src!r} -> {', '.join(dst)}")
+        self.log.info(f"   GLB: {out_glb} ({size / 1e6:.2f} MB, {report['images']} external emissive map(s) in {map_dir}, "
+                      f"BIN chunk untouched, strength {strength})")
+        return {"input": os.path.abspath(cfg.input), "output": out_glb, "strength": strength, "bytes": size,
+                "external": True, "map_dir": map_dir, **report}
 
     def export_result_glb(self, result: dict, out_glb: Optional[str] = None, strength: Optional[float] = None) -> dict:
         """Export the GLB for a finished ``post()`` result: every mesh object's own emissive map."""

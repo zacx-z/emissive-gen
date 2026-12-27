@@ -40,6 +40,10 @@ class PipelineConfig:
     uv_layer: Optional[str] = None
     glb_output: Optional[str] = None              # --glb-output: also export a GLB with the emissive map attached
     emission_strength: float = 3.0                # glTF KHR_materials_emissive_strength for --glb-output
+    glb_external_maps: bool = False               # GLB output: reference external map files instead of embedding (JSON-only edit)
+    glb_map_dir: Optional[str] = None             # --external-maps: directory for the map files (default: next to the GLB)
+    glb_map_name: Optional[str] = None            # --external-maps: {asset}/{object} file-name template
+    glb_texcoord: Optional[int] = None            # --external-maps: force the UV set (TEXCOORD_n)
     engine: str = "CYCLES"
     device: str = "CPU"
     passes: str = "color,depth,normal,id"
@@ -58,7 +62,7 @@ class PipelineConfig:
     gemini_base_url: str = GEMINI_DEFAULT_BASE_URL
     silhouette_mask: bool = True                  # restrict per-view glow to the object silhouette (depth pass)
     gemini_consistency: bool = True
-    gemini_plan: bool = True                      # per-view vision planning call (skip views with nothing to light)               # pass the first generated view's emissive pass as a style reference to later views
+    gemini_plan: bool = True                      # per-view vision planning call (skip views with nothing to light)
     mock_direct: bool = False                     # mock backend emits only glow on black (tests the Gemini-style path)
     prompt: str = DEFAULT_PROMPT
     negative_prompt: str = DEFAULT_NEGATIVE_PROMPT
@@ -102,6 +106,12 @@ class PipelineConfig:
     @property
     def resolved_output_dir(self) -> str:
         return self.output_dir or os.path.join(self.work_dir, "output")
+
+    @property
+    def gemini_params(self) -> GeminiParams:
+        """GeminiParams as the backend sees them: ``--no-view-plan`` (``gemini_plan``) turns planning off."""
+        from dataclasses import replace
+        return replace(self.gemini, plan=bool(self.gemini_plan and self.gemini.plan))
 
     def final_prompt(self) -> str:
         q = DENSITY_QUALIFIERS.get(self.density.lower())

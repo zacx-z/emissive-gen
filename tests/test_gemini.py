@@ -226,3 +226,29 @@ def test_planner_element_list_reaches_instruction(tmp_path):
     assert "backlit buttons on the shelf" in calls["prompt"] and "draw only these" in calls["prompt"]
     assert res.info["plan"] == "backlit buttons on the shelf"
     assert res.info["usage"]["images"] == 1
+
+
+def test_no_view_plan_makes_no_planner_calls(tmp_path):
+    """`--no-view-plan` (PipelineConfig.gemini_plan -> gemini_params.plan) must skip the paid planning calls."""
+    calls = {"text": 0}
+
+    class FakeClient:
+        def generate_text(self, *a, **k):
+            calls["text"] += 1
+            raise AssertionError("planner must not be called with --no-view-plan")
+
+        def generate_image(self, prompt, images, aspect_ratio="1:1", image_size=None, temperature=None):
+            calls["prompt"] = prompt
+            return _png_bytes(np.zeros((16, 16, 3), dtype=np.float32)), None, {"promptTokenCount": 1000}
+
+    from emissive_gen.imageio import write_png8
+    from emissive_gen.config import PipelineConfig
+    from emissive_gen.cli import build_parser, config_from_args
+    cfg = config_from_args(build_parser().parse_args(["run", "--no-view-plan"]), "run")
+    color = tmp_path / "front_color.png"
+    write_png8(str(color), np.zeros((16, 16, 3), dtype=np.float32))
+    view = ViewInputs(name="front", color_png=str(color), depth_png=None, normal_png=None, depth_exr=None)
+    be = G.GeminiBackend(FakeClient(), cfg.gemini_params)
+    res = be.generate(view, str(tmp_path / "gen"), "prompt", None, None, 0)
+    assert calls["text"] == 0 and res.info["plan"] is None and "draw only these" not in calls["prompt"]
+    assert PipelineConfig().gemini_params.plan is True  # default stays on

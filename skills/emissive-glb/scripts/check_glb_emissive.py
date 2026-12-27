@@ -4,14 +4,17 @@
     python3 check_glb_emissive.py model.glb [--expect-strength 3]
 
 Prints one block per material: whether it has an emissive texture, which image it resolves to
-(embedded or external, and the pixel size for embedded PNGs), the emissiveFactor and
-KHR_materials_emissive_strength, plus which mesh nodes use it. Then one line per mesh node so a
-multi-object asset (one emissive map per object) can be checked at a glance. Exits 0 when every mesh
-primitive's material carries an embedded emissive texture and nothing is missing, 1 otherwise.
+(embedded or external -- external files are looked up relative to the GLB -- and the pixel size for
+PNGs), the emissiveFactor and KHR_materials_emissive_strength, plus which mesh nodes use it. Then one
+line per mesh node so a multi-object asset (one emissive map per object) can be checked at a glance.
+Exits 0 when every mesh primitive's material carries an emissive texture whose file is embedded or
+present, and nothing is missing, 1 otherwise.
 """
 import json
+import os
 import struct
 import sys
+from urllib.parse import unquote, urlparse
 
 GLB_MAGIC = 0x46546C67
 JSON_CHUNK = 0x4E4F534A
@@ -51,11 +54,29 @@ def png_size(gltf, image, binary):
         return None
     view = views[image["bufferView"]]
     start = view.get("byteOffset", 0)
-    head = binary[start:start + 24]
+    return _png_dims(binary[start:start + 24])
+
+
+def _png_dims(head):
     if not head.startswith(PNG_MAGIC):
         return None
     w, h = struct.unpack(">II", head[16:24])
     return w, h
+
+
+def external_image(path, image):
+    """(resolved file path or None, dims or None) for an external image URI, relative to the GLB."""
+    uri = image.get("uri", "")
+    if urlparse(uri).scheme or not uri:
+        return None, None  # http(s)/data: URIs are not checked
+    target = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(path)), unquote(uri.split("#")[0])))
+    if not os.path.isfile(target):
+        return target, None
+    try:
+        with open(target, "rb") as fh:
+            return target, _png_dims(fh.read(24))
+    except OSError:
+        return target, None
 
 
 def main(argv):
@@ -93,12 +114,20 @@ def main(argv):
             continue  # not an error by itself: only meshes must be covered (see below)
         src = textures[tex["index"]].get("source") if tex["index"] < len(textures) else None
         img = images[src] if src is not None and src < len(images) else {}
-        where = "embedded" if "bufferView" in img else f"external uri={img.get('uri')}"
-        dims = png_size(j, img, binary) if "bufferView" in img else None
+        dims = None
+        if "bufferView" in img:
+            where = "embedded"
+            dims = png_size(j, img, binary)
+        elif img.get("uri"):
+            target, dims = external_image(path, img)
+            where = f"external uri={img['uri']}" + (" (file ok)" if dims else f" (MISSING{' at ' + target if target else ''})")
+            if target and not dims and not urlparse(img["uri"]).scheme:
+                ok = False
+        else:
+            where = "NO IMAGE DATA"
+            ok = False
         if dims:
             where += f" {dims[0]}x{dims[1]}"
-        if "bufferView" not in img:
-            ok = False
         emissive_images.add(src)
         print(f"material {name!r} (meshes: {used_by}): emissiveTexture -> image {src} ({img.get('mimeType', '?')}, {where}); "
               f"emissiveFactor={factor}; "

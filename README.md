@@ -162,6 +162,31 @@ sharing. `--map-out` / `--preview-out` then write one file per object, `<stem>_<
 `previews` (`map` / `preview` stay the single path for one-object assets). Want a single texture instead?
 Join the mesh into one object first (one UV layout → one map).
 
+**External maps / keeping the source GLB intact (`--external-maps`).** The default GLB export is a
+Blender round-trip: the asset is re-imported and re-exported, so nodes are renamed (`Mesh_0`),
+vertices re-split and every texture embedded. If a downstream cooker keys off the *source* GLB (one
+`.mesh` per node, material names, external texture URIs + `.meta` sidecars), that is the wrong tool.
+`--external-maps` (on `glb`, `run --glb-output`, `export-glb`) edits only the source GLB's **JSON
+chunk** — stdlib, no Blender — so the BIN chunk stays byte-for-byte identical and node names, meshes,
+accessors and existing images are untouched. The map(s) are written as 8-bit PNG files to `--map-dir`
+(default: next to the output GLB, e.g. a sibling `textures/` dir) and referenced with a URI relative
+to the GLB (`../textures/<name>.png`); each mapped mesh gets `emissiveTexture` on its own material,
+`emissiveFactor: [1,1,1]` and `KHR_materials_emissive_strength` (materials or meshes shared between
+objects with different maps are duplicated as JSON entries, buffers still shared; objects without a
+map are untouched). Options: `--map-dir DIR`, `--map-name TEMPLATE` (`{asset}`/`{object}`, default
+`{asset}_emissive` or `{asset}_{object}_emissive` for multi-object assets), `--texcoord N` (force the
+UV set; default inferred from the bake's UV layer name, else 0). `.glb` input only — other formats
+still use the Blender export. Note this edits the JSON the way any glTF tool would; the pipeline
+never writes to the input file, it writes a new GLB next to the maps.
+
+```bash
+# maps next to the GLB, existing external textures + node names kept, BIN chunk byte-identical
+emissive glb asset.glb -o out/models/asset.glb --external-maps --map-dir out/textures
+
+# maps in a sibling textures/ dir, referenced as ../textures/<asset>_<object>_emissive.png
+emissive glb Prop_X.glb -o assets/models/Prop_X.glb --external-maps --map-dir assets/textures
+```
+
 ### No GPU? Try the mock backend
 
 `--backend mock` paints synthetic neon strokes on the albedo views instead of calling ComfyUI, so the
@@ -196,6 +221,7 @@ python3 skills/emissive-glb/scripts/check_glb_emissive.py out/asset_emissive.glb
 | `--no-view-plan`, `--gemini-planner-model` | plan on, gemini-3.5-flash-lite | Per-view "what emits light here" planning call (skips views with nothing to light) |
 | `--max-spill`, `--min-iou`, `--no-consistency`, `--no-silhouette-mask` | 0.15, 0.6, consistency on, mask on | Framing check / retry, cross-view style reference |
 | `--glb-output PATH`, `--emission-strength` | –, 3.0 | Also export a GLB with the emissive map(s) attached (one per mesh object) |
+| `--external-maps`, `--map-dir`, `--map-name`, `--texcoord` | off, next to the GLB, `{asset}[_{object}]_emissive`, inferred | Reference the maps as external PNG files, editing only the source GLB's JSON chunk (BIN chunk, node names and existing images untouched; `.glb` input only) |
 | `--comfy-url` | `http://127.0.0.1:8188` | ComfyUI API |
 | `--checkpoint`, `--controlnet`, `--model-family sdxl\|flux` | SDXL defaults | Model files present on the server |
 | `--controlnet-strength` | 0.85 | Depth ControlNet strength |
@@ -251,6 +277,7 @@ src/emissive_gen/
   blender/render_rig.py   Stage 1 (bpy)      blender/bake_engine.py  Stage 4 (bpy)
   blender/_bl_common.py   shared bpy helpers  blender/make_test_asset.py  sample asset
   blender/export_glb.py   --glb-output: emissive map(s) onto the materials (per object, shared materials split), KHR_materials_emissive_strength
+  glb_attach.py        --external-maps: JSON-chunk-only GLB edit (external image URIs, BIN chunk untouched; stdlib, no Blender)
   gemini.py            hosted Gemini ("Nano Banana") backend: requests, per-view planning, framing retry, cost
   comfy/client.py      ComfyUI REST + WebSocket client (upload, queue, progress, history, download)
   comfy/graph_builder.py  graph synthesis + validation against /object_info

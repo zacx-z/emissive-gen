@@ -49,3 +49,28 @@ def test_defaults_are_consistent():
     assert cfg.resolved_output_dir.endswith("output")
     d = cfg.to_json()
     assert isinstance(d["graph"]["checkpoint"], str)
+
+
+def test_no_view_plan_reaches_the_gemini_backend():
+    """--no-view-plan sets gemini_plan, which the backend only sees through cfg.gemini_params.plan."""
+    cfg = PipelineConfig()
+    assert cfg.gemini_plan and cfg.gemini_params.plan is True  # planning is on by default
+    args = build_parser().parse_args(["run", "--no-view-plan"])
+    cfg = config_from_args(args, "run")
+    assert cfg.gemini_plan is False and cfg.gemini_params.plan is False
+    # either knob turns it off; the other GeminiParams fields pass through untouched
+    assert PipelineConfig(gemini={"plan": False}).gemini_params.plan is False
+    assert cfg.gemini_params.model == cfg.gemini.model and cfg.gemini_params.plan_votes == 5
+    # an explicit --gemini-plan-votes / model still applies
+    args = build_parser().parse_args(["run", "--gemini-model", "m", "--gemini-plan-votes", "2"])
+    gp = config_from_args(args, "run").gemini_params
+    assert gp.model == "m" and gp.plan_votes == 2 and gp.plan is True
+
+
+def test_external_map_flags_map_to_config():
+    for argv in (["glb", "a.glb"], ["run", "a.glb"], ["export-glb", "a.glb"]):
+        full = argv + ["--external-maps", "--map-dir", "textures", "--map-name", "{asset}_{object}", "--texcoord", "1"]
+        cfg = config_from_args(build_parser().parse_args(full), argv[0])
+        assert cfg.glb_external_maps is True and cfg.glb_map_dir == "textures" and cfg.glb_map_name == "{asset}_{object}"
+        assert cfg.glb_texcoord == 1
+        assert config_from_args(build_parser().parse_args(argv), argv[0]).glb_external_maps is False

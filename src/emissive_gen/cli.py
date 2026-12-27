@@ -144,6 +144,22 @@ def _add_post(p: argparse.ArgumentParser) -> None:
                         "(e.g. out/asset_emissive.glb)")
     g.add_argument("--emission-strength", type=float, default=None,
                    help="glTF emissive strength written by --glb-output (default 3.0)")
+    _add_external_maps(g)
+
+
+def _add_external_maps(g) -> None:
+    """GLB output options shared by `glb`, `--glb-output` and `export-glb`."""
+    g.add_argument("--external-maps", action="store_true",
+                   help="GLB output: reference the emissive map(s) as external PNG files (see --map-dir) instead of embedding them. "
+                        "The source GLB is edited at the JSON level only: BIN chunk byte-identical, node names, vertex split and "
+                        "existing images untouched (no Blender round-trip). .glb input only")
+    g.add_argument("--map-dir", default=None, metavar="DIR",
+                   help="--external-maps: where to write the map files (default: next to the output GLB); URIs are relative to the GLB")
+    g.add_argument("--map-name", default=None, metavar="TEMPLATE",
+                   help="--external-maps: map file name template with {asset} and {object} "
+                        "(default: {asset}_emissive, or {asset}_{object}_emissive for multi-object assets)")
+    g.add_argument("--texcoord", type=int, default=None, metavar="N",
+                   help="--external-maps: UV set (TEXCOORD_n) the maps were baked to (default: inferred from the bake's UV layer, else 0)")
 
 
 def _add_glb(p: argparse.ArgumentParser) -> None:
@@ -253,6 +269,11 @@ def config_from_args(args: argparse.Namespace, sub: str) -> PipelineConfig:
         post["preview"] = False
     if post:
         overrides["post"] = post
+    if d.get("external_maps"):
+        overrides["glb_external_maps"] = True
+    for src, dst in (("map_dir", "glb_map_dir"), ("map_name", "glb_map_name"), ("texcoord", "glb_texcoord")):
+        if d.get(src) is not None:
+            overrides[dst] = d[src]
     for k in ("blender", "asset_id", "log_file", "output_dir", "work_dir", "glb_output", "emission_strength"):
         if d.get(k) is not None:
             overrides[k] = d[k]
@@ -406,6 +427,12 @@ def cmd_glb(args) -> int:
             summary["preview"] = next(iter(summary["previews"].values())) if single else None
             log.info(f"map preview: {summary['preview']}" if single else f"map previews: {summary['previews']}")
         summary["work_dir"] = cfg.work_dir if not tmp_work or args.keep_work else None
+        exported = result.get("glb_export") or {}
+        summary["embedded"] = not exported.get("external", False)
+        if exported.get("external"):
+            summary["map_dir"] = exported["map_dir"]
+            summary["glb_maps"] = {name: o["image"] for name, o in exported["objects"].items()}  # URIs, relative to the GLB
+            log.info(f"external maps: {exported['map_dir']} (URIs relative to the GLB)")
         if args.json:
             print(json.dumps(summary, indent=2, default=str))
         else:
@@ -546,6 +573,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "output/result.json of the last run, else the *_emissive.png in --output-dir)")
     p.add_argument("--output", default=None, help="output GLB (default: <output-dir>/<asset>_emissive.glb)")
     p.add_argument("--strength", type=float, default=None, help="glTF emissive strength (default 3.0)")
+    _add_external_maps(p.add_argument_group("external maps (instead of embedding)"))
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_export_glb)
 

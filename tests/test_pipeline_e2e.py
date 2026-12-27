@@ -95,7 +95,7 @@ def _dump_active_uvs(blend: str, out_dir) -> Dict[str, "np.ndarray"]:
     return {os.path.splitext(f)[0]: np.load(os.path.join(out_dir, f)) for f in os.listdir(out_dir) if f.endswith(".npy")}
 
 
-def _emissive_per_node(gltf: dict) -> dict:
+def _emissive_per_node(gltf: dict, embedded: bool = True) -> dict:
     """node name -> set of emissive image indices used by its primitives (materials must all have one)."""
     out = {}
     for node in gltf["nodes"]:
@@ -104,7 +104,10 @@ def _emissive_per_node(gltf: dict) -> dict:
             tex = mat["emissiveTexture"]
             assert mat["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"] == 3.0
             img = gltf["textures"][tex["index"]]["source"]
-            assert "bufferView" in gltf["images"][img], "emissive image must be embedded"
+            if embedded:
+                assert "bufferView" in gltf["images"][img], "emissive image must be embedded"
+            else:
+                assert "uri" in gltf["images"][img] and "bufferView" not in gltf["images"][img]
             out.setdefault(node["name"], set()).add(img)
     return out
 
@@ -350,6 +353,122 @@ def test_uv_mode_follows_rig_json_unless_overridden(assets, tmp_path):
     Pipeline(_mock_cfg(assets["multi"], work, views="front", uv_mode="force")).render()
     p = Pipeline(_mock_cfg(assets["multi"], work, views="front"))  # config default is 'smart'
     assert p.cfg.uv_mode == "smart" and p._uv_mode() == "force" and p._uv_mode("keep") == "keep"
+
+
+@requires_blender
+def test_cli_glb_external_maps_preserves_bin_and_node_names(assets, tmp_path):
+    """`glb --external-maps`: source GLB edited at the JSON level only -- BIN chunk byte-identical, node
+    names / meshes untouched, maps written as external PNGs referenced relative to the GLB."""
+    import io
+    import contextlib
+    import hashlib
+    from emissive_gen.cli import main
+    from emissive_gen.glb_attach import read_glb
+    out_dir = tmp_path / "models"
+    out_glb = str(out_dir / "pod.glb")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = main(["glb", assets["multi"], "-o", out_glb, "--external-maps", "--map-dir", str(tmp_path / "textures"),
+                   "--backend", "mock", "--mock-direct", "--view-res", "128", "--texture-resolution", "128", "--views", "front", "--json"])
+    assert rc == 0
+    text = buf.getvalue()
+    summary, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
+    assert summary["embedded"] is False and summary["map_dir"] == str(tmp_path / "textures")
+    src_gltf, src_bin = read_glb(assets["multi"])
+    out, out_bin = read_glb(out_glb)
+    assert out_bin == src_bin, "BIN chunk must be byte-identical"
+    assert hashlib.sha256(out_bin).hexdigest() == hashlib.sha256(src_bin).hexdigest()
+    assert [n.get("name") for n in out["nodes"]] == [n.get("name") for n in src_gltf["nodes"]]
+    assert len(out["meshes"]) == len(src_gltf["meshes"])  # no mesh copies needed here: every node has its own mesh
+    assert out["accessors"] == src_gltf["accessors"] and out["buffers"] == src_gltf["buffers"]
+    # every image is external, relative to the GLB (../textures/...), with mimeType, and the file exists
+    assert all("bufferView" not in i and i["mimeType"] == "image/png" for i in out["images"])
+    assert all(i["uri"].startswith("../textures/") for i in out["images"]), [i["uri"] for i in out["images"]]
+    assert all(os.path.isfile(os.path.join(str(out_dir), i["uri"])) for i in out["images"])
+    # nodes -> own material -> own external image, strength applied, shared materials split per object
+    per_node = _emissive_per_node(out, embedded=False)
+    assert set(per_node) == POD_OBJECTS and all(len(v) == 1 for v in per_node.values())
+    assert len(set().union(*per_node.values())) == len(POD_OBJECTS)
+    assert {"Hull_Pod_Hull", "Hull_Pod_Fin", "LED_Strip"} <= {m["name"] for m in out["materials"]}
+    assert out["extensionsUsed"] == ["KHR_materials_emissive_strength"]
+    assert summary["glb_maps"]["Pod_LED"] == "../textures/pod_multi_Pod_LED_emissive.png"
+    import cv2
+    img = cv2.imread(str(tmp_path / "textures" / "pod_multi_Pod_LED_emissive.png"), cv2.IMREAD_UNCHANGED)
+    assert img.shape == (128, 128, 3) and img.dtype.name == "uint8"
+
+
+@requires_blender
+def test_external_maps_errors_and_texcoord_override(assets, tmp_path):
+    """--external-maps: non-.glb input and a colliding --map-name fail cleanly; --texcoord forces TEXCOORD_n."""
+    from emissive_gen.glb_attach import read_glb, write_glb
+    from emissive_gen.pipeline import Pipeline, PipelineError
+    work = str(tmp_path / "w")
+    Pipeline(_mock_cfg(assets["multi"], work, views="front")).run()
+    maps = {n: {"png": os.path.join(work, "output", f"pod_multi_{n}_emissive.png")} for n in ("Pod_Hull", "Pod_LED")}
+    pipe = Pipeline(_mock_cfg(assets["multi"], work, views="front"))
+    with pytest.raises(PipelineError, match="needs a .glb input"):
+        pipe.cfg.input = assets["multi"].replace(".glb", ".obj")
+        pipe.export_glb(out_glb=str(tmp_path / "x.glb"), object_maps=maps, external=True)
+    pipe.cfg.input = assets["multi"]
+    with pytest.raises(PipelineError, match="same file"):
+        pipe.export_glb(out_glb=str(tmp_path / "x.glb"), object_maps=maps, external=True, map_name="fixed")
+    # a GLB with two UV sets: --texcoord 1 lands on TEXCOORD_1
+    gltf, binary = read_glb(assets["multi"])
+    for m in gltf["meshes"]:
+        for p in m["primitives"]:
+            p["attributes"]["TEXCOORD_1"] = p["attributes"]["TEXCOORD_0"]
+    two = str(tmp_path / "two_uv.glb")
+    write_glb(two, gltf, binary)
+    pipe.cfg.input = two
+    info = pipe.export_glb(out_glb=str(tmp_path / "two.glb"), object_maps={"Pod_Hull": maps["Pod_Hull"], "Pod_LED": maps["Pod_LED"]},
+                           external=True, texcoord=1)
+    out, _ = read_glb(str(tmp_path / "two.glb"))
+    hull = next(n for n in out["nodes"] if n.get("name") == "Pod_Hull")
+    mat = out["materials"][out["meshes"][hull["mesh"]]["primitives"][0]["material"]]
+    assert mat["emissiveTexture"]["texCoord"] == 1 and info["external"] is True
+
+
+@requires_blender
+def test_external_maps_single_shared_map_stays_one_image(assets, tmp_path):
+    """One map for the whole asset (--emissive): one external image, every material wired in place, no splits."""
+    from emissive_gen.glb_attach import read_glb
+    work = str(tmp_path / "w")
+    Pipeline(_mock_cfg(assets["multi"], work, views="front")).run()
+    src, sbin = read_glb(assets["multi"])
+    pipe = Pipeline(_mock_cfg(assets["multi"], work, views="front"))
+    out_glb = str(tmp_path / "m" / "all.glb")
+    info = pipe.export_glb(emissive_png=os.path.join(work, "output", "pod_multi_Pod_Hull_emissive.png"), out_glb=out_glb,
+                           external=True, map_dir=str(tmp_path / "textures"))
+    assert info["images"] == 1 and info["split_materials"] == {} and info["split_meshes"] == {}
+    out, obin = read_glb(out_glb)
+    assert obin == sbin
+    assert [m["name"] for m in out["materials"]] == [m["name"] for m in src["materials"]]  # nothing duplicated
+    assert all("emissiveTexture" in m for m in out["materials"])
+    assert len(out["images"]) == 1 and out["images"][0]["uri"] == "../textures/pod_multi_emissive.png"
+    assert (tmp_path / "textures" / "pod_multi_emissive.png").is_file()
+    # a name template demanding {object} cannot apply to a shared map
+    from emissive_gen.pipeline import PipelineError
+    with pytest.raises(PipelineError, match="single shared map"):
+        pipe.export_glb(emissive_png=os.path.join(work, "output", "pod_multi_Pod_Hull_emissive.png"), out_glb=out_glb,
+                        external=True, map_name="{asset}_{object}")
+
+
+@requires_blender
+def test_run_glb_output_external_maps(assets, tmp_path):
+    """`run --glb-output --external-maps` drives the JSON-only attach from the run's per-object maps."""
+    from emissive_gen.glb_attach import read_glb
+    work = str(tmp_path / "w")
+    out_glb = str(tmp_path / "out" / "pod.glb")
+    res = Pipeline(_mock_cfg(assets["multi"], work, views="front", glb_output=out_glb, glb_external_maps=True,
+                             glb_map_dir=str(tmp_path / "tex"))).run()
+    assert res["outputs"]["glb"] == out_glb and res["glb_export"]["external"] is True
+    assert res["glb_export"]["images"] == len(POD_OBJECTS) and res["glb_export"]["map_dir"] == str(tmp_path / "tex")
+    src, sbin = read_glb(assets["multi"])
+    out, obin = read_glb(out_glb)
+    assert obin == sbin and [n.get("name") for n in out["nodes"]] == [n.get("name") for n in src["nodes"]]
+    assert all(i["uri"].startswith("../tex/") and os.path.isfile(os.path.join(str(tmp_path / "out"), i["uri"])) for i in out["images"])
+    # no texture is embedded in the output GLB, and the maps still hang off the right nodes
+    assert len(_emissive_per_node(out, embedded=False)) == len(POD_OBJECTS)
 
 
 @requires_blender

@@ -42,6 +42,7 @@ emissive glb INPUT.glb -o OUTPUT.glb [--map-out MAP] [options]
 | `--map-format png8\|png16\|exr` | from extension, else `png8` | `png16` = 16-bit sRGB master |
 | `--preview-out PATH` | none | 8-bit sRGB copy of the map (one file per mesh object for multi-object assets) |
 | `--emission-strength F` | `3.0` | glTF emissive strength (1 = plain map, 2–5 for visible glow in engine) |
+| `--external-maps` (+ `--map-dir DIR`, `--map-name T`, `--texcoord N`) | off | Write the map(s) as external PNGs referenced from the GLB (`../textures/...`) instead of embedding them, editing only the source GLB's JSON chunk: BIN chunk byte-identical, node/material names and existing images untouched (no Blender round-trip). `.glb` input only |
 | `--gemini-model ID` | `gemini-3-pro-image-preview` | **use `gemini-3.1-flash-image`** for normal work: ~5× faster, ~3× cheaper per view |
 | `--gemini-mode emissive\|repaint` | `emissive` | `emissive` = model paints only the glow on black (best); `repaint` = re-render + difference |
 | `--density sparse\|moderate\|dense` | `moderate` | authored lights (screens, signs, buttons) → `moderate`; want just a few accents → `sparse` |
@@ -49,7 +50,7 @@ emissive glb INPUT.glb -o OUTPUT.glb [--map-out MAP] [options]
 | `--view-res N` | `1024` | render/generation view size (square) |
 | `--texture-resolution N` | `2048` | final map size (`4096` for hero assets) |
 | `--views auto\|6\|10\|14\|front,top,...` | `auto` | `auto` = 6 axis views, adds diagonals only if coverage is low |
-| `--no-view-plan`, `--gemini-plan-votes N` | plan on, 5 | per-view planning vote: decides which views have anything to light, skips the rest (saves calls) |
+| `--no-view-plan`, `--gemini-plan-votes N` | plan on, 5 | per-view planning vote: decides which views have anything to light, skips the rest (saves calls). `--no-view-plan` skips all planning calls (every view is generated) |
 | `--keep-work`, `--work-dir DIR` | temp dir deleted | keep intermediates (`views/`, `gen/`, `bake/`, `result.json`, logs) |
 | `--json` | off | print a JSON summary (glb, map/maps, strength, views, qa, usage; `objects` lists the mesh objects) |
 
@@ -82,9 +83,12 @@ then paint generic halo on every edge.
 ## Verify before reporting
 
 ```bash
-# 1. the GLB really carries an embedded emissive map with the intended strength
+# 1. the GLB really carries an emissive map with the intended strength
 python3 <skill_dir>/scripts/check_glb_emissive.py out/asset_emissive.glb --expect-strength 3
-#    -> "material 'Material_0': emissiveTexture -> image 0 (image/png, embedded); ... strength=3.0" + "OK"
+#    -> "material 'Material_0': emissiveTexture -> image 0 (image/png, embedded 128x128); ... strength=3.0"
+#       + one "mesh 'X': Material -> image N" line per mesh + "meshes covered=N/N" + "OK".
+#    With --external-maps the images show as "external uri=../textures/... (file ok) 2048x2048" and the
+#    check FAILS with "(MISSING at ...)" if the PNG is not where the URI points (the GLB was moved).
 
 # 2. the map: file size / resolution / bit depth
 python3 -c "import cv2;i=cv2.imread('out/asset_emissive.png',cv2.IMREAD_UNCHANGED);print(i.shape,i.dtype)"
@@ -137,12 +141,23 @@ credits are depleted — stop and tell the user, do not retry in a loop.
    material shared between objects is duplicated per object (`Hull` → `Hull_Pod_Hull`, `Hull_Pod_Fin`)
    so each keeps its own glow. One GLB, N embedded emissive textures — verify with the check script,
    which prints every mesh → material → image.
+   With `--external-maps` this step is a JSON-chunk edit instead (no Blender): the maps are written
+   as external PNGs (`--map-dir`) with URIs relative to the GLB, and the source's BIN chunk, node
+   names, vertex split and existing images stay exactly as they were — use it when a downstream
+   cooker depends on the source GLB (one `.mesh` per node, material names, texture `.meta` sidecars).
 
 Known limits & remedies:
 
 - **Multi-object assets** — one emissive texture per mesh object (the GLB grows by one 2048² PNG per
   object; 6 objects at 2048² ≈ 6 × ~1–4 MB). That is correct and self-contained; if the target engine
-  wants a single texture, join the mesh into one object first (one UV layout → one map).
+  wants a single texture, join the mesh into one object first (one UV layout → one map). With
+  `--external-maps` the GLB stays tiny and the PNGs live in `--map-dir` — keep them at the relative
+  path the URI encodes (the check script resolves them against the GLB's directory).
+- **Downstream cooks keyed off the source GLB** — the default export is a Blender round-trip (nodes
+  re-named `Mesh_0`, vertices re-split, all textures embedded). If the consumer needs the source GLB's
+  node names / BIN chunk / external texture URIs (e.g. per-node `.mesh` files, material-name → guid
+  pairing, a `.meta` sidecar per texture), use `--external-maps`: it edits only the JSON chunk and
+  writes external PNGs. `.glb` input only; other formats still go through Blender.
 - **Plain props with no real lights** → planning answers `NONE` everywhere and you get an all-black
   map. That is faithful ("nothing glows"). If the user wants a creative/invented glow, pass
   `--no-view-plan` and a concrete prompt; expect invented lights on blank surfaces.
