@@ -122,13 +122,30 @@ retry, the view is discarded instead of baking a clipped rim (`--gemini-drop-mis
 prices on the paid tier are ≈ US$0.04–0.07 per generated view for Flash-image models and ≈ US$0.13 for
 Nano Banana Pro, plus cents for the planning calls.
 
-### Attaching the map to the asset (GLB)
+### GLB in, GLB out (`emissive glb`)
+
+The one-shot form for asset → asset with the emissive map baked in; the standalone map is optional:
 
 ```bash
-emissive run asset.glb ... --glb-output out/asset_emissive.glb --emission-strength 3
-# or, on an existing output dir:
-emissive export-glb asset.glb --emissive out/asset_emissive.png --output out/asset_emissive.glb --strength 3
+# GLB with the emissive map attached + the map saved next to it (8-bit sRGB PNG)
+emissive glb asset.glb -o out/asset_emissive.glb --map-out out/asset_emissive.png
+
+# 16-bit master PNG, or linear EXR
+emissive glb asset.glb -o out/asset.glb --map-out out/asset_16.png --map-format png16
+emissive glb asset.glb -o out/asset.glb --map-out out/asset.exr
+
+# only the GLB, with a stronger emissive and the temp work dir kept
+emissive glb asset.glb -o out/asset.glb --emission-strength 5 --keep-work
 ```
+
+Options specific to `glb`: `-o/--output` (default `./<asset>_emissive.glb`), `--map-out PATH`,
+`--map-format png8|png16|exr`, `--preview-out PATH`, `--emission-strength` (default 3.0), `--keep-work`
+(default: intermediates live in a temp dir and are deleted). It accepts every generation/bake/post option
+(`--backend`, `--gemini-model`, `--prompt`, `--view-res`, `--texture-resolution`, `--views`, ...) and any
+3D input format Blender imports (`.glb/.gltf/.fbx/.obj/.blend`).
+
+The other two ways to get a GLB are `emissive run ... --glb-output out/asset.glb` and, on existing
+outputs, `emissive export-glb asset.glb --emissive map.png --output out.glb --strength 3`.
 
 The source asset is imported, every material's Principled BSDF gets the emissive map wired into Emission
 Color (same UVs) with `KHR_materials_emissive_strength`, and all textures are embedded so the GLB is
@@ -172,7 +189,7 @@ emissive run examples/assets/test_pod.glb --backend mock --view-res 512 --textur
 | `--seam-blend R` | 0 | Feather glowing UV seams (pull both sides toward their mean) when `seam_variance` is high |
 | `--spec spec.json` | – | Load the design §6.1 input specification; flags override it |
 
-Subcommands: `doctor`, `run`, `render`, `generate`, `bake`, `post`, `export-glb`, `graph`, `batch`.
+Subcommands: `doctor`, `glb`, `run`, `render`, `generate`, `bake`, `post`, `export-glb`, `graph`, `batch`.
 
 Environment: `BLENDER_PATH` (Blender executable), `COMFY_URL` (default ComfyUI URL), `GEMINI_API_KEY` (or `GOOGLE_API_KEY`). Requests to a
 loopback ComfyUI bypass system HTTP proxies; set `EMISSIVE_TRUST_ENV=1` to force proxy use.

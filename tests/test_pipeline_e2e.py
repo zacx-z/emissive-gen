@@ -120,3 +120,35 @@ def test_full_pipeline_mock_direct_mode(assets, tmp_path):
     assert o["qa"]["non_zero_pixel_percentage"] > 0.5 and o["qa"]["black_fraction"] > 0.3
     gen = json.load(open(tmp_path / "w" / "gen" / "generation.json"))
     assert gen["views"]["front"]["direct"] is True
+
+
+@requires_blender
+def test_cli_glb_command_outputs_glb_and_optional_map(assets, tmp_path):
+    """`emissive glb` writes a GLB with the emissive attached and, optionally, a standalone map."""
+    from emissive_gen.cli import main
+    out_glb = str(tmp_path / "out" / "pod_emissive.glb")
+    out_map = str(tmp_path / "out" / "pod_emissive.png")
+    rc = main(["glb", assets["single"], "-o", out_glb, "--map-out", out_map, "--preview-out", str(tmp_path / "out" / "prev.png"),
+               "--backend", "mock", "--mock-direct", "--view-res", "256", "--texture-resolution", "512",
+               "--emission-strength", "2.5", "--views", "front", "--no-view-plan"])
+    assert rc == 0 and os.path.isfile(out_glb) and os.path.isfile(out_map)
+    # map is an 8-bit sRGB PNG of the requested texture resolution
+    import cv2
+    img = cv2.imread(out_map, cv2.IMREAD_UNCHANGED)
+    assert img.shape == (512, 512, 3) and img.dtype.name == "uint8"
+    # GLB carries the emissive texture with the requested strength, all textures embedded
+    import struct
+    data = open(out_glb, "rb").read()
+    off = 12
+    while off < len(data):
+        clen, ctype = struct.unpack("<II", data[off:off + 8])
+        if ctype == 0x4E4F534A:
+            gltf = json.loads(data[off + 8:off + 8 + clen])
+            break
+        off += 8 + clen
+    mat = gltf["materials"][0]
+    assert "emissiveTexture" in mat
+    assert mat["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"] == 2.5
+    assert all("bufferView" in i for i in gltf.get("images", []))
+    # the default work dir is temporary and removed on success
+    assert not any(n.startswith("emissive_glb_") for n in os.listdir(tmp_path))

@@ -1,6 +1,7 @@
 """Command-line interface for emissive-gen.
 
     emissive doctor                      # check Blender, Python deps, ComfyUI, model files
+    emissive glb asset.glb -o out.glb --map-out out.png   # one-shot: GLB in -> GLB with emissive (+ optional map)
     emissive run asset.glb --prompt "neon cyan circuitry" --output-dir out
     emissive render|generate|bake|post   # individual stages (share --work-dir)
     emissive batch specs/                # run every §6.1 spec JSON in a directory
@@ -11,7 +12,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
@@ -142,6 +145,18 @@ def _add_post(p: argparse.ArgumentParser) -> None:
                    help="glTF emissive strength written by --glb-output (default 3.0)")
 
 
+def _add_glb(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("GLB output (glb command)")
+    g.add_argument("-o", "--output", default=None, metavar="OUT.glb",
+                   help="Output GLB with the emissive map attached (default: ./<asset>_emissive.glb)")
+    g.add_argument("--map-out", default=None, metavar="PATH",
+                   help="Also write the standalone emissive map to PATH (.png -> 8-bit sRGB, .exr -> linear float)")
+    g.add_argument("--map-format", choices=["png8", "png16", "exr"], default=None,
+                   help="Format of --map-out (default: exr for a .exr path, else png8)")
+    g.add_argument("--preview-out", default=None, metavar="PATH", help="Also write an 8-bit sRGB preview of the map")
+    g.add_argument("--keep-work", action="store_true", help="Keep the temporary work directory (intermediates, result.json)")
+
+
 def _add_spec(p: argparse.ArgumentParser) -> None:
     p.add_argument("--spec", default=None, help="JSON input specification (design §6.1); flags override the file")
 
@@ -249,7 +264,7 @@ def config_from_args(args: argparse.Namespace, sub: str) -> PipelineConfig:
         cfg = PipelineConfig(**overrides)
     if d.get("input"):
         cfg.input = d["input"]
-    if not cfg.input and sub in ("run", "render", "bake", "generate", "post", "export-glb"):
+    if not cfg.input and sub in ("run", "render", "bake", "generate", "post", "export-glb", "glb"):
         # fall back to the input recorded in rig.json
         rig = os.path.join(os.path.abspath(cfg.work_dir), "rig.json")
         if os.path.exists(rig):
@@ -326,6 +341,60 @@ def cmd_post(args) -> int:
         write_json(p.result_path, res)
         return res
     return _stage_command(args, run)
+
+
+def cmd_glb(args) -> int:
+    """One-shot: asset in -> GLB with the emissive map attached, optionally a standalone map file."""
+    tmp_work = False
+    if args.work_dir is None:
+        args.work_dir = tempfile.mkdtemp(prefix="emissive_glb_")
+        tmp_work = True
+    args.output_dir = os.path.join(args.work_dir, "output")
+    stem = os.path.splitext(os.path.basename(args.input or "asset"))[0]
+    out_glb = os.path.abspath(args.output or os.path.join(os.getcwd(), f"{stem}_emissive.glb"))
+    args.glb_output = out_glb
+    cfg = config_from_args(args, "glb")
+    log_file = args.log_file or (None if tmp_work else os.path.join(cfg.work_dir, "pipeline.log"))
+    log = setup_logging(args.verbose, log_file)
+    if cfg.backend == "comfy" and cfg.prompt is None:
+        pass
+    try:
+        result = Pipeline(cfg).run(write_result=not tmp_work or args.keep_work)
+        asset_id = result["asset_id"]
+        png16 = os.path.join(cfg.output_dir, f"{asset_id}_emissive.png")
+        exr = os.path.join(cfg.output_dir, f"{asset_id}_emissive.exr")
+        summary: Dict[str, Any] = {
+            "glb": out_glb, "emissive_strength": cfg.emission_strength, "texture_resolution": cfg.texture_resolution,
+            "map": None, "map_format": None, "backend": cfg.backend, "prompt": cfg.prompt,
+            "views": result.get("views"), "qa": result.get("qa"), "generation": result.get("generation"),
+        }
+        if args.map_out:
+            fmt = args.map_format or ("exr" if args.map_out.lower().endswith(".exr") else "png8")
+            from .imageio import read_png, write_png8
+            target = os.path.abspath(args.map_out)
+            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+            if fmt == "png8":
+                write_png8(target, read_png(png16))       # emissive map is already sRGB-encoded
+            elif fmt == "png16":
+                shutil.copyfile(png16, target)
+            else:
+                shutil.copyfile(exr, target)
+            summary["map"], summary["map_format"] = target, fmt
+            log.info(f"emissive map: {target} ({fmt})")
+        if args.preview_out:
+            from .imageio import read_png, write_png8
+            write_png8(os.path.abspath(args.preview_out), read_png(png16))
+            summary["preview"] = os.path.abspath(args.preview_out)
+            log.info(f"map preview: {summary['preview']}")
+        summary["work_dir"] = cfg.work_dir if not tmp_work or args.keep_work else None
+        if args.json:
+            print(json.dumps(summary, indent=2, default=str))
+        else:
+            log.info(f"GLB: {out_glb}")
+        return 0
+    finally:
+        if tmp_work and not args.keep_work:
+            shutil.rmtree(args.work_dir, ignore_errors=True)
 
 
 def cmd_export_glb(args) -> int:
@@ -419,6 +488,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_bake)
     p = parent_stage("post", "Stage 5: mask, bleed, export 16-bit PNG / EXR, QA (needs bake/bake.json)", False, _add_post)
     p.set_defaults(func=cmd_post)
+
+    p = parent_stage("glb", "One-shot: asset (GLB/FBX/OBJ/...) -> GLB with the emissive map attached, optional standalone map",
+                     True, _add_render, _add_generate, _add_bake, _add_post, _add_glb)
+    p.set_defaults(func=cmd_glb)
 
     p = sub.add_parser("export-glb", help="Attach an emissive map to a GLB's materials and export a self-contained GLB")
     _add_common(p)
