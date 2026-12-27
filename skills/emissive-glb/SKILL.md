@@ -1,6 +1,6 @@
 ---
 name: emissive-glb
-description: Generate an emissive (glow) texture map for a 3D model and deliver it as a self-contained GLB with the emissive map baked into the materials — input GLB in, GLB with emissive out, optionally plus the standalone map (8-bit PNG, 16-bit PNG or EXR). Uses headless Blender to render views and bake the UV texture, and a generative image backend (Gemini "Nano Banana" image models by default; ComfyUI or an offline mock also available). Use whenever an asset has no emissive map and needs screens/LEDs/signs/lights to glow, or when a GLB needs an emissive texture attached.
+description: 'Generate an emissive (glow) texture map for a 3D model and deliver it as a self-contained GLB with the emissive map baked into the materials — input GLB in, GLB with emissive out, optionally plus the standalone map (8-bit PNG, 16-bit PNG or EXR). Uses headless Blender to render views and bake the UV texture, and a generative image backend (Gemini "Nano Banana" image models by default; ComfyUI or an offline mock also available). Use whenever an asset has no emissive map and needs screens/LEDs/signs/lights to glow, or when a GLB needs an emissive texture attached.'
 ---
 
 # GLB → GLB with an emissive map
