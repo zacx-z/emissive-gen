@@ -2,6 +2,8 @@
 import json
 import os
 
+from typing import Dict
+
 import numpy as np
 import pytest
 
@@ -28,7 +30,9 @@ def assets(tmp_path_factory):
     single = str(d / "pod_single.glb")
     run_blender("make_test_asset", ["--out", multi], quiet=True)
     run_blender("make_test_asset", ["--out", single, "--join"], quiet=True)
-    return {"multi": multi, "single": single}
+    nouv = str(d / "pod_nouv.glb")
+    run_blender("make_test_asset", ["--out", nouv, "--no-uv"], quiet=True)
+    return {"multi": multi, "single": single, "nouv": nouv}
 
 
 def _mock_cfg(asset: str, work: str, **kw) -> PipelineConfig:
@@ -36,17 +40,59 @@ def _mock_cfg(asset: str, work: str, **kw) -> PipelineConfig:
                           texture_resolution=256, coverage_res=64, **kw)
 
 
-def _gltf_json(path: str) -> dict:
-    """Parse the JSON chunk of a GLB."""
+def _glb_chunks(path: str):
+    """(gltf JSON, BIN chunk bytes) of a GLB."""
     import struct
     data = open(path, "rb").read()
-    off = 12
+    off, gltf, binary = 12, None, b""
     while off < len(data):
         clen, ctype = struct.unpack("<II", data[off:off + 8])
+        chunk = data[off + 8:off + 8 + clen]
         if ctype == 0x4E4F534A:
-            return json.loads(data[off + 8:off + 8 + clen])
+            gltf = json.loads(chunk)
+        elif ctype == 0x004E4942:
+            binary = chunk
         off += 8 + clen
-    raise AssertionError(f"{path}: no JSON chunk")
+    assert gltf is not None, f"{path}: no JSON chunk"
+    return gltf, binary
+
+
+def _gltf_json(path: str) -> dict:
+    return _glb_chunks(path)[0]
+
+
+def _accessor(gltf: dict, binary: bytes, index: int):
+    """Float32 VEC2 accessor of a GLB (TEXCOORD_n)."""
+    a = gltf["accessors"][index]
+    v = gltf["bufferViews"][a["bufferView"]]
+    start = v.get("byteOffset", 0) + a.get("byteOffset", 0)
+    import numpy as np
+    return np.frombuffer(binary, dtype=np.float32, count=a["count"] * 2, offset=start).reshape(-1, 2).copy()
+
+
+def _dump_active_uvs(blend: str, out_dir) -> Dict[str, "np.ndarray"]:
+    """{object: active UV loop coordinates} read from a saved .blend (Blender must be installed)."""
+    import subprocess
+    import textwrap
+    from emissive_gen.blender import find_blender
+    script = os.path.join(out_dir, "dump_uv.py")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(script, "w") as fh:
+        fh.write(textwrap.dedent('''
+            import bpy, numpy as np, sys, os
+            argv = sys.argv[sys.argv.index("--") + 1:]
+            bpy.ops.wm.open_mainfile(filepath=argv[0])
+            for ob in bpy.data.objects:
+                if ob.type == "MESH" and len(ob.data.uv_layers):
+                    uv = ob.data.uv_layers.active
+                    arr = np.empty(len(uv.data) * 2, np.float32)
+                    uv.data.foreach_get("uv", arr)
+                    np.save(os.path.join(argv[1], ob.name + ".npy"), arr)
+            '''))
+    subprocess.run([find_blender(), "--background", "--factory-startup", "--python", script, "--", os.path.abspath(blend), os.path.abspath(out_dir)],
+                   check=True, capture_output=True)
+    import numpy as np
+    return {os.path.splitext(f)[0]: np.load(os.path.join(out_dir, f)) for f in os.listdir(out_dir) if f.endswith(".npy")}
 
 
 def _emissive_per_node(gltf: dict) -> dict:
@@ -263,6 +309,47 @@ def test_export_glb_partial_object_maps(assets, tmp_path):
     assert node_mat["Pod_Fin"] == "Hull" and "emissiveTexture" not in mats["Hull"]
     assert {node_mat[n] for n in ("Pod_Panel_L", "Pod_Panel_R", "Pod_Thruster")} == {"Panel"} and "emissiveTexture" not in mats["Panel"]
     assert len(gltf["images"]) == 2
+
+
+@requires_blender
+@pytest.mark.parametrize("asset, uv_mode", [("nouv", "smart"), ("multi", "force")])
+def test_generated_uvs_are_reproduced_by_bake_and_export(assets, tmp_path, asset, uv_mode):
+    """UVs the render rig generates (smart when missing, or force) are not in the source asset, yet the bake
+    and the GLB export re-import it: rig.json records the uv_mode and both stages regenerate the *same*
+    layout. Previously a UV-less object failed the bake with 'has no UV layer'.
+    """
+    import os.path
+    work = str(tmp_path / "w")
+    out_glb = str(tmp_path / "out" / "pod_emissive.glb")
+    res = Pipeline(_mock_cfg(assets[asset], work, views="front", glb_output=out_glb, save_blend=True, uv_mode=uv_mode)).run()
+    rig = json.load(open(os.path.join(work, "rig.json")))
+    assert rig["uv_mode"] == uv_mode and all(o["uv_layer"] == "UVMap" for o in rig["objects"])
+    assert all(o["uv_layer"] == "UVMap" for o in res["outputs"]["objects"].values())
+    assert res["outputs"]["objects"]["Pod_Hull"]["qa"]["non_zero_pixel_percentage"] > 0
+    # bake: bit-identical UV coordinates to the rig's (the ones the views were baked against)
+    rig_uv = _dump_active_uvs(os.path.join(work, "scene.blend"), tmp_path / "rig_uv")
+    bake_uv = _dump_active_uvs(os.path.join(work, "bake", "bake_scene.blend"), tmp_path / "bake_uv")
+    assert set(rig_uv) == set(bake_uv) == POD_OBJECTS
+    for name in POD_OBJECTS:
+        assert np.array_equal(rig_uv[name], bake_uv[name]), name
+    # export: every mesh carries UVs + its emissive, and the exported TEXCOORD_0 is the same layout
+    gltf, binary = _glb_chunks(out_glb)
+    assert all("TEXCOORD_0" in p["attributes"] for m in gltf["meshes"] for p in m["primitives"])
+    assert len(_emissive_per_node(gltf)) == len(POD_OBJECTS)
+    hull = next(n for n in gltf["nodes"] if n.get("name") == "Pod_Hull")
+    uv = _accessor(gltf, binary, gltf["meshes"][hull["mesh"]]["primitives"][0]["attributes"]["TEXCOORD_0"])
+    uv[:, 1] = 1.0 - uv[:, 1]  # glTF V-up -> Blender V-down
+    as_set = lambda a: set(map(tuple, np.round(a.reshape(-1, 2), 5)))  # the exporter merges vertices: compare as sets
+    assert as_set(uv) == as_set(rig_uv["Pod_Hull"])
+
+
+@requires_blender
+def test_uv_mode_follows_rig_json_unless_overridden(assets, tmp_path):
+    """A later bake / export-glb without --uv-mode reproduces the rig's mode; an explicit flag overrides it."""
+    work = str(tmp_path / "w")
+    Pipeline(_mock_cfg(assets["multi"], work, views="front", uv_mode="force")).render()
+    p = Pipeline(_mock_cfg(assets["multi"], work, views="front"))  # config default is 'smart'
+    assert p.cfg.uv_mode == "smart" and p._uv_mode() == "force" and p._uv_mode("keep") == "keep"
 
 
 @requires_blender

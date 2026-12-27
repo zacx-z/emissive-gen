@@ -190,7 +190,7 @@ python3 skills/emissive-glb/scripts/check_glb_emissive.py out/asset_emissive.glb
 | `--views auto\|6\|10\|14` | `auto` | Axis views; `auto` adds diagonals until ray-cast surface coverage ≥ `--min-coverage` (only if they gain ≥ `--coverage-gain`, so enclosed geometry never triggers extra views) |
 | `--projection ortho\|perspective` | `ortho` | Camera type of the rig |
 | `--view-res` / `--gen-res` | 1024 | View render size / diffusion size |
-| `--uv-mode keep\|smart\|force` | `smart` | Smart UV Project when UVs are missing |
+| `--uv-mode keep\|smart\|force` | `smart` | Smart UV Project when UVs are missing (`force`: always); rig.json records the mode and the bake + GLB export re-create the same layout
 | `--backend comfy\|gemini\|mock` | `comfy` | Generation backend (`gemini` = hosted Nano Banana models, needs `GEMINI_API_KEY`) |
 | `--gemini-model`, `--gemini-mode emissive\|repaint`, `--gemini-inputs` | gemini-3-pro-image-preview, emissive, color,depth,normal | Gemini backend |
 | `--no-view-plan`, `--gemini-planner-model` | plan on, gemini-3.5-flash-lite | Per-view "what emits light here" planning call (skips views with nothing to light) |

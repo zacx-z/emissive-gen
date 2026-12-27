@@ -116,7 +116,8 @@ credits are depleted — stop and tell the user, do not retry in a loop.
 
 1. **Render rig** — imports the asset (GLB/GLTF/FBX/OBJ/BLEND), normalises it to a unit box, keeps
    existing UVs (Smart-UV only if missing), renders 6 axis views (adaptive diagonals if coverage is
-   low) as unlit albedo PNG + linear EXR depth + world normal.
+   low) as unlit albedo PNG + linear EXR depth + world normal. Assets without UVs are fine: rig.json
+   records the UV mode and the bake and the GLB export re-create the identical layout.
 2. **Per-view planning** — a small vision model (`gemini-3.5-flash-lite`) is asked what in *that view*
    emits light; each view is planned 5 times and majority wins. `NONE` (blank back panel, plain
    underside, side sheet) → the view is skipped = black pass, no image call. The list it returns is

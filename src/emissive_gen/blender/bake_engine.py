@@ -48,6 +48,9 @@ def parse_args(argv):
     p.add_argument("--depth-epsilon", type=float, default=0.01,
                    help="Occlusion depth tolerance as a fraction of the camera clip range")
     p.add_argument("--uv-layer", default=None, help="Override the UV map name for all objects")
+    p.add_argument("--uv-mode", default=None, choices=["keep", "smart", "force"],
+                   help="How the render rig prepared UVs (default: rig.json's uv_mode, else smart). The bake re-imports the "
+                        "source asset, so UVs the rig generated (smart when missing / force) are created again the same way")
     p.add_argument("--device", default="CPU", choices=["CPU", "GPU"])
     p.add_argument("--bake-samples", type=int, default=1)
     p.add_argument("--filter-width", type=float, default=0.01,
@@ -372,16 +375,21 @@ def main(argv=None) -> int:
     bl.reset_scene(engine="CYCLES", device=args.device, samples=args.bake_samples)
     bpy.context.scene.cycles.filter_width = args.filter_width
     bl.import_asset(args.input)
-    objs = []
+    # The rig's UV layer may be one it generated (not in the source asset): reproduce the rig's handling.
+    uv_mode = args.uv_mode or rig.get("uv_mode") or "smart"
+    objs, uv_layers = [], {}
     for entry in rig["objects"]:
         ob = bpy.data.objects.get(entry["name"])
         if ob is None or ob.type != "MESH":
             raise SystemExit(f"Object '{entry['name']}' from rig.json not found after import")
         uv_name = args.uv_layer or entry.get("uv_layer")
-        if uv_name and uv_name in ob.data.uv_layers:
-            ob.data.uv_layers.active = ob.data.uv_layers[uv_name]
-        if len(ob.data.uv_layers) == 0:
-            raise SystemExit(f"Object '{ob.name}' has no UV layer")
+        if uv_name and uv_name not in ob.data.uv_layers:
+            bl.log(f"'{ob.name}': UV layer '{uv_name}' is not in the source asset; regenerating with '{uv_mode}' mode")
+            uv_name = None
+        try:
+            uv_layers[ob.name] = bl.ensure_uv_layer(ob, uv_mode, uv_name)
+        except (ValueError, RuntimeError) as exc:
+            raise SystemExit(f"Object '{ob.name}': {exc}") from None
         objs.append(ob)
     norm = rig["normalization"]
     bl.apply_normalization(objs, norm["center"], norm["scale"])
@@ -392,9 +400,8 @@ def main(argv=None) -> int:
     images = [load_view_images(v, rig_dir) for v in views]
 
     results = {}
-    for ob, entry in zip(objs, rig["objects"]):
-        uv_layer = args.uv_layer or entry.get("uv_layer") or ob.data.uv_layers.active.name
-        results[ob.name] = bake_object(ob, uv_layer, views, images, group, args, out_dir)
+    for ob in objs:
+        results[ob.name] = bake_object(ob, uv_layers[ob.name], views, images, group, args, out_dir)
 
     if args.save_blend:
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(out_dir, "bake_scene.blend"))

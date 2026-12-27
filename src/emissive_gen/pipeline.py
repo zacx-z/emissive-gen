@@ -249,7 +249,8 @@ class Pipeline:
         return {"model": model, "usage": usage, "estimated_cost_usd": round(cost, 4) if cost is not None else None}
 
     def export_glb(self, emissive_png: Optional[str] = None, out_glb: Optional[str] = None,
-                   strength: Optional[float] = None, object_maps: Optional[Dict[str, Any]] = None) -> dict:
+                   strength: Optional[float] = None, object_maps: Optional[Dict[str, Any]] = None,
+                   uv_mode: Optional[str] = None) -> dict:
         """Attach baked emissive map(s) to the source asset's materials and export a self-contained GLB.
 
         ``emissive_png`` wires one map into every material. ``object_maps`` (``{object: png}`` or
@@ -257,7 +258,8 @@ class Pipeline:
         own map into its materials -- multi-object assets bake one map per object, and a material
         shared between objects is split so each keeps its glow. With neither argument the maps are
         discovered in the output directory (``result.json`` / ``bake/bake.json``, else the single
-        ``*_emissive.png``).
+        ``*_emissive.png``). ``uv_mode`` (default: the render rig's) is how the export regenerates UVs the
+        pipeline created for objects whose source has none.
         """
         cfg = self.cfg
         strength = cfg.emission_strength if strength is None else strength
@@ -286,7 +288,7 @@ class Pipeline:
                 write_png8(tex8, read_png(png))
                 maps[name] = {"png": tex8, "uv_layer": None if isinstance(entry, str) else entry.get("uv_layer")}
             maps_json = write_json(os.path.join(self.work_dir, "emissive_glb_maps.json"), maps)
-            args += ["--object-maps", maps_json, "--uv-mode", cfg.uv_mode]
+            args += ["--object-maps", maps_json, "--uv-mode", self._uv_mode(uv_mode)]
             if cfg.uv_layer:
                 args += ["--uv-layer", cfg.uv_layer]
         else:
@@ -386,8 +388,19 @@ class Pipeline:
         write_png8(out, 1.0 - read_exr_gray(exr))  # near = bright
         return out
 
+    def _uv_mode(self, override: Optional[str] = None) -> str:
+        """UV handling the bake / export must reproduce: an explicit flag, else what the render rig recorded, else the config."""
+        if override:
+            return override
+        if os.path.exists(self.rig_path):
+            try:
+                return self._load_rig().get("uv_mode") or self.cfg.uv_mode
+            except PipelineError:
+                pass
+        return self.cfg.uv_mode
+
     # ------------------------------------------------------------------ Stage 4
-    def bake(self) -> dict:
+    def bake(self, uv_mode: Optional[str] = None) -> dict:
         cfg = self.cfg
         self._load_rig()
         self._ensure(self.bake_dir)
@@ -396,7 +409,7 @@ class Pipeline:
         args = ["--input", os.path.abspath(cfg.input), "--rig", self.rig_path, "--manifest", self.manifest_path,
                 "--output-dir", self.bake_dir, "--resolution", cfg.texture_resolution, "--gamma", cfg.gamma,
                 "--depth-epsilon", cfg.depth_epsilon, "--device", cfg.bake_device, "--bake-samples", cfg.bake_samples,
-                "--coverage-res", cfg.coverage_res, "--seam-samples", cfg.seam_samples]
+                "--coverage-res", cfg.coverage_res, "--seam-samples", cfg.seam_samples, "--uv-mode", self._uv_mode(uv_mode)]
         if cfg.uv_layer:
             args += ["--uv-layer", cfg.uv_layer]
         if cfg.save_blend:

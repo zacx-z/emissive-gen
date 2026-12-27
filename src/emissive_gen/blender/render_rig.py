@@ -233,6 +233,8 @@ def main(argv=None) -> int:
         "projection": args.projection,
         "view_res": args.view_res,
         "normal_space": args.normal_space,
+        "uv_mode": args.uv_mode,  # how UVs were prepared; bake / export re-import the asset and must reproduce it
+        "uv_layer": args.uv_layer,
         "normalization": {"center": center, "scale": scale, "unit_extent": 1.0,
                           "bbox_min": [float(v) for v in bmin], "bbox_max": [float(v) for v in bmax]},
         "objects": [{"name": ob.name, "uv_layer": uv_layers[ob.name], "polygons": len(ob.data.polygons),

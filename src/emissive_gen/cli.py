@@ -331,7 +331,7 @@ def cmd_generate(args) -> int:
 
 
 def cmd_bake(args) -> int:
-    return _stage_command(args, lambda p: p.bake())
+    return _stage_command(args, lambda p: p.bake(uv_mode=args.uv_mode))  # explicit flag overrides rig.json's uv_mode
 
 
 def cmd_post(args) -> int:
@@ -443,7 +443,7 @@ def cmd_export_glb(args) -> int:
             from .util import get_logger
             get_logger().error(f"ERROR: cannot read --object-maps {args.object_maps}: {exc}")
             return 2
-    out = Pipeline(cfg).export_glb(args.emissive, args.output, args.strength, object_maps=object_maps)
+    out = Pipeline(cfg).export_glb(args.emissive, args.output, args.strength, object_maps=object_maps, uv_mode=args.uv_mode)
     if args.json:
         print(json.dumps(out, indent=2))
     return 0
