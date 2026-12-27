@@ -38,9 +38,9 @@ emissive glb INPUT.glb -o OUTPUT.glb [--map-out MAP] [options]
 | Option | Default | Notes |
 |---|---|---|
 | `-o`, `--output OUT.glb` | `./<asset>_emissive.glb` | output GLB; all textures embedded, `KHR_materials_emissive_strength` on every material that got the map |
-| `--map-out PATH` | none | also write the standalone map: `.png` → 8-bit sRGB, `.exr` → linear float |
+| `--map-out PATH` | none | also write the standalone map: `.png` → 8-bit sRGB, `.exr` → linear float. Multi-object assets: one file per mesh object, `<stem>_<object><ext>` |
 | `--map-format png8\|png16\|exr` | from extension, else `png8` | `png16` = 16-bit sRGB master |
-| `--preview-out PATH` | none | 8-bit sRGB copy of the map |
+| `--preview-out PATH` | none | 8-bit sRGB copy of the map (one file per mesh object for multi-object assets) |
 | `--emission-strength F` | `3.0` | glTF emissive strength (1 = plain map, 2–5 for visible glow in engine) |
 | `--gemini-model ID` | `gemini-3-pro-image-preview` | **use `gemini-3.1-flash-image`** for normal work: ~5× faster, ~3× cheaper per view |
 | `--gemini-mode emissive\|repaint` | `emissive` | `emissive` = model paints only the glow on black (best); `repaint` = re-render + difference |
@@ -51,7 +51,7 @@ emissive glb INPUT.glb -o OUTPUT.glb [--map-out MAP] [options]
 | `--views auto\|6\|10\|14\|front,top,...` | `auto` | `auto` = 6 axis views, adds diagonals only if coverage is low |
 | `--no-view-plan`, `--gemini-plan-votes N` | plan on, 5 | per-view planning vote: decides which views have anything to light, skips the rest (saves calls) |
 | `--keep-work`, `--work-dir DIR` | temp dir deleted | keep intermediates (`views/`, `gen/`, `bake/`, `result.json`, logs) |
-| `--json` | off | print a JSON summary (glb, map, strength, views, qa, usage) |
+| `--json` | off | print a JSON summary (glb, map/maps, strength, views, qa, usage; `objects` lists the mesh objects) |
 
 Typical calls:
 
@@ -131,10 +131,17 @@ credits are depleted — stop and tell the user, do not retry in a loop.
    EXR (linear).
 6. **GLB export** — imports the source asset, wires the map into each Principled BSDF's Emission
    Color with the requested strength, embeds all textures (8-bit sRGB PNG for the emissive), writes
-   the GLB. Source textures keep their original bytes.
+   the GLB. Source textures keep their original bytes. A multi-object asset gets **one map per mesh
+   object** (each object has its own UV layout): each object's materials receive its own map, and a
+   material shared between objects is duplicated per object (`Hull` → `Hull_Pod_Hull`, `Hull_Pod_Fin`)
+   so each keeps its own glow. One GLB, N embedded emissive textures — verify with the check script,
+   which prints every mesh → material → image.
 
 Known limits & remedies:
 
+- **Multi-object assets** — one emissive texture per mesh object (the GLB grows by one 2048² PNG per
+  object; 6 objects at 2048² ≈ 6 × ~1–4 MB). That is correct and self-contained; if the target engine
+  wants a single texture, join the mesh into one object first (one UV layout → one map).
 - **Plain props with no real lights** → planning answers `NONE` everywhere and you get an all-black
   map. That is faithful ("nothing glows"). If the user wants a creative/invented glow, pass
   `--no-view-plan` and a concrete prompt; expect invented lights on blank surfaces.
@@ -160,8 +167,9 @@ Known limits & remedies:
 # full pipeline keeping every intermediate stage in an explicit work dir
 emissive run asset.glb --backend gemini --gemini-model gemini-3.1-flash-image --prompt "..." \
     --view-res 1024 --texture-resolution 2048 --work-dir out/work --output-dir out --glb-output out/asset.glb
-# re-attach a map you already have to a GLB (no generation)
-emissive export-glb asset.glb --emissive out/asset_emissive.png -o out/asset_emissive.glb --strength 3
+# re-attach the maps of a finished run to the asset (no generation); --object-maps FILE takes a hand-written {object: png} mapping
+emissive export-glb asset.glb --output out/asset_emissive.glb --work-dir out/work --strength 3
+emissive export-glb asset.glb --emissive out/asset_emissive.png -o out/asset_emissive.glb --strength 3   # one map for every material
 # individual stages: render -> generate -> bake -> post (share --work-dir)
 ```
 

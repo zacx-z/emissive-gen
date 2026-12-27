@@ -140,7 +140,8 @@ def _add_post(p: argparse.ArgumentParser) -> None:
     g.add_argument("--seam-variance-threshold", type=float, default=None)
     g.add_argument("--no-preview", action="store_true")
     g.add_argument("--glb-output", default=None,
-                   help="Also export a GLB of the source asset with the emissive map attached (e.g. out/asset_emissive.glb)")
+                   help="Also export a GLB of the source asset with the emissive map(s) attached - one map per mesh object "
+                        "(e.g. out/asset_emissive.glb)")
     g.add_argument("--emission-strength", type=float, default=None,
                    help="glTF emissive strength written by --glb-output (default 3.0)")
 
@@ -150,10 +151,12 @@ def _add_glb(p: argparse.ArgumentParser) -> None:
     g.add_argument("-o", "--output", default=None, metavar="OUT.glb",
                    help="Output GLB with the emissive map attached (default: ./<asset>_emissive.glb)")
     g.add_argument("--map-out", default=None, metavar="PATH",
-                   help="Also write the standalone emissive map to PATH (.png -> 8-bit sRGB, .exr -> linear float)")
+                   help="Also write the standalone emissive map to PATH (.png -> 8-bit sRGB, .exr -> linear float); "
+                        "multi-object assets write one file per mesh object: <stem>_<object><ext>")
     g.add_argument("--map-format", choices=["png8", "png16", "exr"], default=None,
                    help="Format of --map-out (default: exr for a .exr path, else png8)")
-    g.add_argument("--preview-out", default=None, metavar="PATH", help="Also write an 8-bit sRGB preview of the map")
+    g.add_argument("--preview-out", default=None, metavar="PATH",
+                   help="Also write an 8-bit sRGB preview of the map (one file per mesh object for multi-object assets)")
     g.add_argument("--keep-work", action="store_true", help="Keep the temporary work directory (intermediates, result.json)")
 
 
@@ -335,12 +338,21 @@ def cmd_post(args) -> int:
     def run(p):
         res = p.post()
         if p.cfg.glb_output:
-            info = p.export_glb(os.path.join(p.output_dir, f"{res['asset_id']}_emissive.png"), p.cfg.glb_output)
+            info = p.export_result_glb(res, p.cfg.glb_output)
             res["outputs"]["glb"] = info["output"]
         from .util import write_json
         write_json(p.result_path, res)
         return res
     return _stage_command(args, run)
+
+
+def _per_object_target(path: str, obj: str, single: bool) -> str:
+    """``--map-out MAP.png``: the path itself for single-object assets, ``<stem>_<object>.png`` per object otherwise."""
+    target = os.path.abspath(path)
+    if single:
+        return target
+    stem, ext = os.path.splitext(target)
+    return f"{stem}_{obj}{ext}"
 
 
 def cmd_glb(args) -> int:
@@ -360,32 +372,39 @@ def cmd_glb(args) -> int:
         pass
     try:
         result = Pipeline(cfg).run(write_result=not tmp_work or args.keep_work)
-        asset_id = result["asset_id"]
-        png16 = os.path.join(cfg.output_dir, f"{asset_id}_emissive.png")
-        exr = os.path.join(cfg.output_dir, f"{asset_id}_emissive.exr")
+        objects = result["outputs"]["objects"]  # one emissive map per mesh object
+        single = len(objects) == 1
         summary: Dict[str, Any] = {
             "glb": out_glb, "emissive_strength": cfg.emission_strength, "texture_resolution": cfg.texture_resolution,
-            "map": None, "map_format": None, "backend": cfg.backend, "prompt": cfg.prompt,
+            "objects": list(objects), "map": None, "maps": {}, "previews": {}, "map_format": None,
+            "backend": cfg.backend, "prompt": cfg.prompt,
             "views": result.get("views"), "qa": result.get("qa"), "generation": result.get("generation"),
         }
         if args.map_out:
             fmt = args.map_format or ("exr" if args.map_out.lower().endswith(".exr") else "png8")
             from .imageio import read_png, write_png8
-            target = os.path.abspath(args.map_out)
-            os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-            if fmt == "png8":
-                write_png8(target, read_png(png16))       # emissive map is already sRGB-encoded
-            elif fmt == "png16":
-                shutil.copyfile(png16, target)
-            else:
-                shutil.copyfile(exr, target)
-            summary["map"], summary["map_format"] = target, fmt
-            log.info(f"emissive map: {target} ({fmt})")
+            for name, o in objects.items():
+                target = _per_object_target(args.map_out, name, single)
+                os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+                if fmt == "png8":
+                    write_png8(target, read_png(o["emissive_map"]))       # emissive map is already sRGB-encoded
+                elif fmt == "png16":
+                    shutil.copyfile(o["emissive_map"], target)
+                else:
+                    shutil.copyfile(o["emissive_exr"], target)
+                summary["maps"][name] = target
+                log.info(f"emissive map [{name}]: {target} ({fmt})")
+            summary["map_format"] = fmt
+            summary["map"] = next(iter(summary["maps"].values())) if single else None
         if args.preview_out:
             from .imageio import read_png, write_png8
-            write_png8(os.path.abspath(args.preview_out), read_png(png16))
-            summary["preview"] = os.path.abspath(args.preview_out)
-            log.info(f"map preview: {summary['preview']}")
+            for name, o in objects.items():
+                target = _per_object_target(args.preview_out, name, single)
+                os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+                write_png8(target, read_png(o["emissive_map"]))
+                summary["previews"][name] = target
+            summary["preview"] = next(iter(summary["previews"].values())) if single else None
+            log.info(f"map preview: {summary['preview']}" if single else f"map previews: {summary['previews']}")
         summary["work_dir"] = cfg.work_dir if not tmp_work or args.keep_work else None
         if args.json:
             print(json.dumps(summary, indent=2, default=str))
@@ -397,11 +416,34 @@ def cmd_glb(args) -> int:
             shutil.rmtree(args.work_dir, ignore_errors=True)
 
 
+def _load_object_maps(path: str) -> Dict[str, Dict[str, Any]]:
+    """``--object-maps`` file: {object: png | {png, uv_layer}} -> {object: {"png": abs path, "uv_layer": ...}} (relative paths: the file's directory)."""
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"{path}: expected a non-empty JSON object {{object: png | {{png, uv_layer}}}}")
+    base = os.path.dirname(os.path.abspath(path))
+    maps = {}
+    for name, entry in raw.items():
+        entry = {"png": entry} if isinstance(entry, str) else dict(entry or {})
+        png = entry.get("png") or entry.get("emissive_map") or ""
+        maps[name] = {"png": os.path.normpath(os.path.join(base, png)), "uv_layer": entry.get("uv_layer")}
+    return maps
+
+
 def cmd_export_glb(args) -> int:
     _work_dir_default(args)
     cfg = config_from_args(args, "export-glb")
     setup_logging(args.verbose, cfg.log_file)
-    out = Pipeline(cfg).export_glb(args.emissive, args.output, args.strength)
+    object_maps = None
+    if args.object_maps:
+        try:
+            object_maps = _load_object_maps(args.object_maps)
+        except (OSError, ValueError) as exc:
+            from .util import get_logger
+            get_logger().error(f"ERROR: cannot read --object-maps {args.object_maps}: {exc}")
+            return 2
+    out = Pipeline(cfg).export_glb(args.emissive, args.output, args.strength, object_maps=object_maps)
     if args.json:
         print(json.dumps(out, indent=2))
     return 0
@@ -489,15 +531,19 @@ def build_parser() -> argparse.ArgumentParser:
     p = parent_stage("post", "Stage 5: mask, bleed, export 16-bit PNG / EXR, QA (needs bake/bake.json)", False, _add_post)
     p.set_defaults(func=cmd_post)
 
-    p = parent_stage("glb", "One-shot: asset (GLB/FBX/OBJ/...) -> GLB with the emissive map attached, optional standalone map",
+    p = parent_stage("glb", "One-shot: asset (GLB/FBX/OBJ/...) -> GLB with the emissive map(s) attached, optional standalone map(s)",
                      True, _add_render, _add_generate, _add_bake, _add_post, _add_glb)
     p.set_defaults(func=cmd_glb)
 
-    p = sub.add_parser("export-glb", help="Attach an emissive map to a GLB's materials and export a self-contained GLB")
+    p = sub.add_parser("export-glb", help="Attach emissive map(s) to an asset's materials and export a self-contained GLB")
     _add_common(p)
     _add_render(p)
     p.add_argument("input", help="source 3D asset (.glb/.gltf/.fbx/...)")
-    p.add_argument("--emissive", default=None, help="emissive map PNG (default: the *_emissive.png in --output-dir)")
+    p.add_argument("--emissive", default=None,
+                   help="one emissive map PNG wired into every material (default: the maps of the last run in --work-dir)")
+    p.add_argument("--object-maps", default=None, metavar="JSON",
+                   help="per-object maps instead of one map: JSON {object: png} or {object: {png, uv_layer}} (default: "
+                        "output/result.json of the last run, else the *_emissive.png in --output-dir)")
     p.add_argument("--output", default=None, help="output GLB (default: <output-dir>/<asset>_emissive.glb)")
     p.add_argument("--strength", type=float, default=None, help="glTF emissive strength (default 3.0)")
     p.add_argument("--json", action="store_true")

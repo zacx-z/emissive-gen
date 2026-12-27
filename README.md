@@ -145,11 +145,22 @@ Options specific to `glb`: `-o/--output` (default `./<asset>_emissive.glb`), `--
 3D input format Blender imports (`.glb/.gltf/.fbx/.obj/.blend`).
 
 The other two ways to get a GLB are `emissive run ... --glb-output out/asset.glb` and, on existing
-outputs, `emissive export-glb asset.glb --emissive map.png --output out.glb --strength 3`.
+outputs, `emissive export-glb asset.glb --emissive map.png --output out.glb --strength 3` (without
+`--emissive` it re-attaches the maps of the last run in `--work-dir`; `--object-maps maps.json` takes a
+hand-written `{object: png}` mapping).
 
-The source asset is imported, every material's Principled BSDF gets the emissive map wired into Emission
-Color (same UVs) with `KHR_materials_emissive_strength`, and all textures are embedded so the GLB is
-self-contained. The 16-bit pipeline PNG is down-converted to 8-bit sRGB for the glTF `emissiveTexture`.
+The source asset is imported and every material's Principled BSDF gets the emissive map wired into Emission
+Color with `KHR_materials_emissive_strength`, and all textures are embedded so the GLB is self-contained.
+The 16-bit pipeline PNG is down-converted to 8-bit sRGB for the glTF `emissiveTexture`.
+
+**Multi-object assets.** The bake produces one map per mesh object (each object has its own UV
+layout), so the GLB carries one embedded emissive texture per object, wired through a UV Map node for
+the layer it was baked to. A material shared by several objects cannot carry two different glows, so it
+is duplicated per object (`Hull` → `Hull_Pod_Hull`, `Hull_Pod_Fin`, ...); objects that share one map keep
+sharing. `--map-out` / `--preview-out` then write one file per object, `<stem>_<object><ext>` (e.g.
+`--map-out out/pod.png` → `out/pod_Pod_Hull.png`, ...), and the `--json` summary lists them under `maps` /
+`previews` (`map` / `preview` stay the single path for one-object assets). Want a single texture instead?
+Join the mesh into one object first (one UV layout → one map).
 
 ### No GPU? Try the mock backend
 
@@ -184,7 +195,7 @@ python3 skills/emissive-glb/scripts/check_glb_emissive.py out/asset_emissive.glb
 | `--gemini-model`, `--gemini-mode emissive\|repaint`, `--gemini-inputs` | gemini-3-pro-image-preview, emissive, color,depth,normal | Gemini backend |
 | `--no-view-plan`, `--gemini-planner-model` | plan on, gemini-3.5-flash-lite | Per-view "what emits light here" planning call (skips views with nothing to light) |
 | `--max-spill`, `--min-iou`, `--no-consistency`, `--no-silhouette-mask` | 0.15, 0.6, consistency on, mask on | Framing check / retry, cross-view style reference |
-| `--glb-output PATH`, `--emission-strength` | –, 3.0 | Also export a GLB with the emissive map attached |
+| `--glb-output PATH`, `--emission-strength` | –, 3.0 | Also export a GLB with the emissive map(s) attached (one per mesh object) |
 | `--comfy-url` | `http://127.0.0.1:8188` | ComfyUI API |
 | `--checkpoint`, `--controlnet`, `--model-family sdxl\|flux` | SDXL defaults | Model files present on the server |
 | `--controlnet-strength` | 0.85 | Depth ControlNet strength |
@@ -239,7 +250,7 @@ src/emissive_gen/
   blender.py           locates Blender, runs the bpy scripts headless with streamed logs
   blender/render_rig.py   Stage 1 (bpy)      blender/bake_engine.py  Stage 4 (bpy)
   blender/_bl_common.py   shared bpy helpers  blender/make_test_asset.py  sample asset
-  blender/export_glb.py   --glb-output: emissive map onto the materials, KHR_materials_emissive_strength
+  blender/export_glb.py   --glb-output: emissive map(s) onto the materials (per object, shared materials split), KHR_materials_emissive_strength
   gemini.py            hosted Gemini ("Nano Banana") backend: requests, per-view planning, framing retry, cost
   comfy/client.py      ComfyUI REST + WebSocket client (upload, queue, progress, history, download)
   comfy/graph_builder.py  graph synthesis + validation against /object_info

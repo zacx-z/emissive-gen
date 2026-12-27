@@ -36,6 +36,33 @@ def _mock_cfg(asset: str, work: str, **kw) -> PipelineConfig:
                           texture_resolution=256, coverage_res=64, **kw)
 
 
+def _gltf_json(path: str) -> dict:
+    """Parse the JSON chunk of a GLB."""
+    import struct
+    data = open(path, "rb").read()
+    off = 12
+    while off < len(data):
+        clen, ctype = struct.unpack("<II", data[off:off + 8])
+        if ctype == 0x4E4F534A:
+            return json.loads(data[off + 8:off + 8 + clen])
+        off += 8 + clen
+    raise AssertionError(f"{path}: no JSON chunk")
+
+
+def _emissive_per_node(gltf: dict) -> dict:
+    """node name -> set of emissive image indices used by its primitives (materials must all have one)."""
+    out = {}
+    for node in gltf["nodes"]:
+        for prim in gltf["meshes"][node["mesh"]]["primitives"]:
+            mat = gltf["materials"][prim["material"]]
+            tex = mat["emissiveTexture"]
+            assert mat["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"] == 3.0
+            img = gltf["textures"][tex["index"]]["source"]
+            assert "bufferView" in gltf["images"][img], "emissive image must be embedded"
+            out.setdefault(node["name"], set()).add(img)
+    return out
+
+
 @requires_blender
 def test_render_rig_writes_rig_and_passes(assets, tmp_path):
     cfg = _mock_cfg(assets["multi"], str(tmp_path / "w"), views="6")
@@ -137,18 +164,122 @@ def test_cli_glb_command_outputs_glb_and_optional_map(assets, tmp_path):
     img = cv2.imread(out_map, cv2.IMREAD_UNCHANGED)
     assert img.shape == (512, 512, 3) and img.dtype.name == "uint8"
     # GLB carries the emissive texture with the requested strength, all textures embedded
-    import struct
-    data = open(out_glb, "rb").read()
-    off = 12
-    while off < len(data):
-        clen, ctype = struct.unpack("<II", data[off:off + 8])
-        if ctype == 0x4E4F534A:
-            gltf = json.loads(data[off + 8:off + 8 + clen])
-            break
-        off += 8 + clen
+    gltf = _gltf_json(out_glb)
     mat = gltf["materials"][0]
     assert "emissiveTexture" in mat
     assert mat["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"] == 2.5
     assert all("bufferView" in i for i in gltf.get("images", []))
     # the default work dir is temporary and removed on success
     assert not any(n.startswith("emissive_glb_") for n in os.listdir(tmp_path))
+
+
+POD_OBJECTS = {"Pod_Hull", "Pod_Fin", "Pod_Panel_L", "Pod_Panel_R", "Pod_LED", "Pod_Thruster"}
+
+
+@requires_blender
+def test_cli_glb_command_multi_object_asset(assets, tmp_path):
+    """Multi-object assets bake one map per object: every mesh gets its own map on its own materials.
+
+    Regression test: `post()` writes <asset>_<object>_emissive.png per object, but the GLB export used
+    to look for the single-object <asset>_emissive.png and fail with 'Cannot read image'.
+    """
+    from emissive_gen.cli import main
+    out_dir = tmp_path / "out"
+    out_glb = str(out_dir / "pod_emissive.glb")
+    rc = main(["glb", assets["multi"], "-o", out_glb, "--map-out", str(out_dir / "pod.png"), "--preview-out", str(out_dir / "prev.png"),
+               "--backend", "mock", "--mock-direct", "--view-res", "128", "--texture-resolution", "128", "--views", "front"])
+    assert rc == 0 and os.path.isfile(out_glb)
+    per_node = _emissive_per_node(_gltf_json(out_glb))
+    assert set(per_node) == POD_OBJECTS
+    # one distinct embedded emissive image per object (each baked to its own UV layout)
+    assert all(len(imgs) == 1 for imgs in per_node.values())
+    assert len(set().union(*per_node.values())) == len(POD_OBJECTS)
+    # materials shared in the source (Hull: Hull+Fin, Panel: three objects) are split per object
+    mat_names = {m["name"] for m in _gltf_json(out_glb)["materials"]}
+    assert {"Hull_Pod_Hull", "Hull_Pod_Fin", "Panel_Pod_Panel_L", "Panel_Pod_Panel_R", "Panel_Pod_Thruster", "LED_Strip"} == mat_names
+    # --map-out / --preview-out become one file per object, named <stem>_<object><ext>
+    assert {p.name for p in out_dir.iterdir()} == ({"pod_emissive.glb"} | {f"pod_{n}.png" for n in POD_OBJECTS} | {f"prev_{n}.png" for n in POD_OBJECTS})
+    import cv2
+    assert cv2.imread(str(out_dir / "pod_Pod_LED.png"), cv2.IMREAD_UNCHANGED).shape == (128, 128, 3)
+
+
+@requires_blender
+def test_run_glb_output_and_export_rediscovery_multi_object(assets, tmp_path):
+    """`run --glb-output` attaches per-object maps; a bare `export-glb` re-discovers them from the work dir."""
+    work = str(tmp_path / "w")
+    out_glb = str(tmp_path / "out" / "pod_emissive.glb")
+    res = Pipeline(_mock_cfg(assets["multi"], work, views="front", glb_output=out_glb)).run()
+    assert res["outputs"]["glb"] == out_glb and os.path.isfile(out_glb)
+    assert set(res["outputs"]["objects"]) == POD_OBJECTS
+    assert set(res["glb_export"]["objects"]) == POD_OBJECTS and res["glb_export"]["images"] == len(POD_OBJECTS)
+    assert {k: len(v) for k, v in res["glb_export"]["split_materials"].items()} == {"Hull": 2, "Panel": 3}
+    assert all(o["uv_layer"] == "UVMap" for o in res["outputs"]["objects"].values())
+    per_node = _emissive_per_node(_gltf_json(out_glb))
+    assert len(set().union(*per_node.values())) == len(POD_OBJECTS)
+    # export-glb with no --emissive finds the per-object maps recorded in result.json ...
+    again = str(tmp_path / "out" / "again.glb")
+    info = Pipeline(_mock_cfg(assets["multi"], work, views="front")).export_glb(out_glb=again)
+    assert info["emissive"] is None and set(info["objects"]) == POD_OBJECTS and os.path.isfile(again)
+    # ... or rebuilds them from bake.json when no result.json was written
+    os.remove(os.path.join(work, "output", "result.json"))
+    info = Pipeline(_mock_cfg(assets["multi"], work, views="front")).export_glb(out_glb=again)
+    assert set(info["objects"]) == POD_OBJECTS
+    # single-object assets: the renamed <asset>_emissive.png (per object, or the one map with no run records at all)
+    single_work = str(tmp_path / "s")
+    Pipeline(_mock_cfg(assets["single"], single_work, views="front")).run()
+    info = Pipeline(_mock_cfg(assets["single"], single_work, views="front")).export_glb(out_glb=again)
+    assert set(info["objects"]) == {"Pod"} and info["objects"]["Pod"]["materials"]  # per-object mode with one object
+    os.remove(os.path.join(single_work, "output", "result.json"))
+    os.remove(os.path.join(single_work, "bake", "bake.json"))
+    info = Pipeline(_mock_cfg(assets["single"], single_work, views="front")).export_glb(out_glb=again)
+    assert info["objects"] is None and info["emissive"].endswith("emissive_glb_8bit.png") and os.path.isfile(again)  # one-map mode
+
+
+@requires_blender
+def test_export_glb_partial_object_maps(assets, tmp_path):
+    """`export-glb --object-maps`: bare relative paths resolve against the JSON file; objects without a
+    map keep their materials, and a material they share with a mapped object is split for the mapped one."""
+    from emissive_gen.cli import main
+    work = str(tmp_path / "w")
+    Pipeline(_mock_cfg(assets["multi"], work, views="front")).run()
+    out = tmp_path / "out"
+    out.mkdir()
+    maps = {"Pod_Hull": "../w/output/pod_multi_Pod_Hull_emissive.png",
+            "Pod_LED": {"png": "../w/output/pod_multi_Pod_LED_emissive.png", "uv_layer": "UVMap"}}
+    (out / "maps.json").write_text(json.dumps(maps))
+    out_glb = str(out / "partial.glb")
+    rc = main(["export-glb", assets["multi"], "--object-maps", str(out / "maps.json"), "--output", out_glb, "--work-dir", work + "_export"])
+    assert rc == 0 and os.path.isfile(out_glb)
+    gltf = _gltf_json(out_glb)
+    mats = {m["name"]: m for m in gltf["materials"]}
+    node_mat = {}
+    for n in gltf["nodes"]:
+        for p in gltf["meshes"][n["mesh"]]["primitives"] if "mesh" in n else []:
+            node_mat[n["name"]] = gltf["materials"][p["material"]]["name"]
+    # mapped objects carry their own maps; Hull (shared with the unmapped Pod_Fin) was split for Pod_Hull
+    assert node_mat["Pod_Hull"] == "Hull_Pod_Hull" and node_mat["Pod_LED"] == "LED_Strip"
+    assert len({mats[n]["emissiveTexture"]["index"] for n in ("Hull_Pod_Hull", "LED_Strip")}) == 2
+    # the unmapped objects are untouched (original shared materials, no emissive)
+    assert node_mat["Pod_Fin"] == "Hull" and "emissiveTexture" not in mats["Hull"]
+    assert {node_mat[n] for n in ("Pod_Panel_L", "Pod_Panel_R", "Pod_Thruster")} == {"Panel"} and "emissiveTexture" not in mats["Panel"]
+    assert len(gltf["images"]) == 2
+
+
+@requires_blender
+def test_cli_glb_command_single_object_map_paths_unchanged(assets, tmp_path):
+    """Single-object assets keep the exact --map-out / --preview-out paths and the `map` summary key."""
+    import io
+    import contextlib
+    from emissive_gen.cli import main
+    out_dir = tmp_path / "out"
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = main(["glb", assets["single"], "-o", str(out_dir / "pod.glb"), "--map-out", str(out_dir / "m.png"),
+                   "--preview-out", str(out_dir / "p.png"), "--backend", "mock", "--mock-direct",
+                   "--view-res", "128", "--texture-resolution", "128", "--views", "front", "--json"])
+    assert rc == 0
+    text = buf.getvalue()
+    summary, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
+    assert summary["map"] == str(out_dir / "m.png") and summary["preview"] == str(out_dir / "p.png")
+    assert list(summary["maps"]) == ["Pod"] and summary["objects"] == ["Pod"]
+    assert (out_dir / "m.png").is_file() and (out_dir / "p.png").is_file()

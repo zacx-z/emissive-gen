@@ -17,8 +17,9 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import time
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 from . import __version__
 from .blender import BlenderError, blender_version, find_blender, run_blender
@@ -34,6 +35,12 @@ from .util import get_logger, stage, write_json
 
 class PipelineError(RuntimeError):
     pass
+
+
+def _safe_filename(name: str) -> str:
+    """Object name -> file stem for its 8-bit export texture."""
+    stem = re.sub(r"[^\w.-]", "_", name).lstrip(".")
+    return stem or "object"
 
 
 class Pipeline:
@@ -242,38 +249,128 @@ class Pipeline:
         return {"model": model, "usage": usage, "estimated_cost_usd": round(cost, 4) if cost is not None else None}
 
     def export_glb(self, emissive_png: Optional[str] = None, out_glb: Optional[str] = None,
-                   strength: Optional[float] = None) -> dict:
-        """Attach the baked emissive map to the source asset's materials and export a self-contained GLB."""
+                   strength: Optional[float] = None, object_maps: Optional[Dict[str, Any]] = None) -> dict:
+        """Attach baked emissive map(s) to the source asset's materials and export a self-contained GLB.
+
+        ``emissive_png`` wires one map into every material. ``object_maps`` (``{object: png}`` or
+        ``{object: {"png": ..., "uv_layer": ...}}``, as :meth:`post` records) wires each mesh object's
+        own map into its materials -- multi-object assets bake one map per object, and a material
+        shared between objects is split so each keeps its glow. With neither argument the maps are
+        discovered in the output directory (``result.json`` / ``bake/bake.json``, else the single
+        ``*_emissive.png``).
+        """
         cfg = self.cfg
         strength = cfg.emission_strength if strength is None else strength
-        if not emissive_png:
-            found = sorted(glob.glob(os.path.join(self.output_dir, "*_emissive.png")))
-            if not found:
-                raise PipelineError(f"no emissive map in {self.output_dir}; run the pipeline first or pass --emissive")
-            emissive_png = found[0]
+        if not emissive_png and not object_maps:
+            emissive_png, object_maps = self._find_emissive_maps()
         if not out_glb:
             stem = os.path.splitext(os.path.basename(cfg.input or "asset"))[0]
             out_glb = os.path.join(self.output_dir, f"{stem}_emissive.glb")
         from .imageio import read_png, write_png8
-        self._ensure(self.work_dir)
-        tex8 = os.path.join(self.work_dir, "emissive_glb_8bit.png")  # glTF emissiveTexture is 8-bit sRGB
-        write_png8(tex8, read_png(emissive_png))
-        self._ensure(os.path.dirname(os.path.abspath(out_glb)))
+        self._ensure(self.work_dir, os.path.dirname(self._blender_log("export_glb")))
         report = os.path.join(self.work_dir, "export_glb.json")
         if os.path.exists(report):
             os.remove(report)
-        args = ["--input", os.path.abspath(cfg.input), "--emissive", tex8, "--output", os.path.abspath(out_glb),
+        args = ["--input", os.path.abspath(cfg.input), "--output", os.path.abspath(out_glb),
                 "--strength", str(strength), "--report", report]
-        if cfg.uv_layer:
-            args += ["--uv-layer", cfg.uv_layer]
+        if object_maps:
+            # one 8-bit sRGB copy per object (glTF emissiveTexture is 8-bit sRGB)
+            tex_dir = os.path.join(self.work_dir, "emissive_glb_8bit")
+            self._ensure(tex_dir)
+            maps = {}
+            for name, entry in object_maps.items():
+                png = entry if isinstance(entry, str) else (entry.get("png") or entry.get("emissive_map"))
+                if not png or not os.path.exists(png):
+                    raise PipelineError(f"emissive map for object '{name}' not found: {png}")
+                tex8 = os.path.join(tex_dir, _safe_filename(name) + ".png")
+                write_png8(tex8, read_png(png))
+                maps[name] = {"png": tex8, "uv_layer": None if isinstance(entry, str) else entry.get("uv_layer")}
+            maps_json = write_json(os.path.join(self.work_dir, "emissive_glb_maps.json"), maps)
+            args += ["--object-maps", maps_json, "--uv-mode", cfg.uv_mode]
+            if cfg.uv_layer:
+                args += ["--uv-layer", cfg.uv_layer]
+        else:
+            if not os.path.exists(emissive_png):
+                raise PipelineError(f"emissive map not found: {emissive_png}")
+            tex8 = os.path.join(self.work_dir, "emissive_glb_8bit.png")
+            write_png8(tex8, read_png(emissive_png))
+            args += ["--emissive", tex8]
+            if cfg.uv_layer:
+                args += ["--uv-layer", cfg.uv_layer]
+        self._ensure(os.path.dirname(os.path.abspath(out_glb)))
         run_blender("export_glb", args, blender=cfg.blender, factory_startup=cfg.factory_startup,
                     log_path=self._blender_log("export_glb"))
         if not os.path.exists(report):
             raise BlenderError("GLB export produced no report; see the export_glb Blender log")
         with open(report, "r", encoding="utf-8") as fh:
             info = json.load(fh)
-        self.log.info(f"   GLB: {out_glb} ({info['bytes'] / 1e6:.2f} MB, emissive strength {strength})")
+        self.log.info(f"   GLB: {out_glb} ({info['bytes'] / 1e6:.2f} MB, {info.get('images', 1)} emissive texture(s), "
+                      f"strength {strength})")
         return info
+
+    def export_result_glb(self, result: dict, out_glb: Optional[str] = None, strength: Optional[float] = None) -> dict:
+        """Export the GLB for a finished ``post()`` result: every mesh object's own emissive map."""
+        objects = (result.get("outputs") or {}).get("objects") or {}
+        maps = {name: {"png": o["emissive_map"], "uv_layer": o.get("uv_layer")}
+                for name, o in objects.items() if o.get("emissive_map")}
+        if not maps:
+            raise PipelineError("the result carries no emissive PNG maps (were they disabled with --formats exr?)")
+        return self.export_glb(out_glb=out_glb, strength=strength, object_maps=maps)
+
+    def _find_emissive_maps(self) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """Maps for a bare ``export_glb()``: per-object maps recorded by ``post()`` / the bake, else the one map.
+
+        Returns ``(emissive_png, object_maps)`` with exactly one set. Multi-object assets never have a
+        single ``<asset>_emissive.png`` (that name is only used when the asset has one object).
+        """
+        asset_id = self.cfg.resolved_asset_id
+        if os.path.exists(self.rig_path):
+            try:
+                with open(self.rig_path, "r", encoding="utf-8") as fh:
+                    asset_id = json.load(fh).get("asset_id") or asset_id
+            except (OSError, ValueError):
+                pass
+        recorded = {}
+        if os.path.exists(self.result_path):
+            try:
+                with open(self.result_path, "r", encoding="utf-8") as fh:
+                    res = json.load(fh)
+                recorded = (res.get("outputs") or {}).get("objects") or {}
+                asset_id = res.get("asset_id") or asset_id
+            except (OSError, ValueError):
+                recorded = {}
+        if recorded:
+            maps = {}
+            for name, o in recorded.items():
+                png = o.get("emissive_map")
+                if png and not os.path.exists(png):  # output dir moved since the run
+                    png = os.path.join(self.output_dir, os.path.basename(png))
+                if png and os.path.exists(png):
+                    maps[name] = {"png": png, "uv_layer": o.get("uv_layer")}
+            if maps:
+                return None, maps
+        if os.path.exists(self.bake_json_path):  # e.g. run with --no-result: rebuild names from the bake
+            try:
+                with open(self.bake_json_path, "r", encoding="utf-8") as fh:
+                    baked = json.load(fh)["objects"]
+                maps = {}
+                for name, info in baked.items():
+                    # same naming as post(): <asset>_emissive.png for a single object, else <asset>_<object>_emissive.png
+                    mid = "" if len(baked) == 1 or name == asset_id else f"{name}_"
+                    png = os.path.join(self.output_dir, f"{asset_id}_{mid}emissive.png")
+                    if os.path.exists(png):
+                        maps[name] = {"png": png, "uv_layer": info.get("uv_layer")}
+                if maps:
+                    return None, maps
+            except (OSError, ValueError, KeyError):
+                pass
+        exact = os.path.join(self.output_dir, f"{asset_id}_emissive.png")
+        found = [exact] if os.path.exists(exact) else sorted(glob.glob(os.path.join(self.output_dir, "*_emissive.png")))
+        if not found:
+            raise PipelineError(f"no emissive map in {self.output_dir}; run the pipeline first or pass --emissive")
+        if len(found) > 1:
+            self.log.warning(f"   several maps in {self.output_dir} and no result.json; using {os.path.basename(found[0])}")
+        return found[0], None
 
     def _reference_copy(self, emissive_png16: str, view_name: str) -> str:
         """8-bit sRGB copy of an emissive pass, usable as an image-model reference."""
@@ -328,7 +425,7 @@ class Pipeline:
                 # rename single-object outputs to <asset>_emissive.png/.exr (design §6.2)
                 res = self._rename_single(res, name, asset_id)
             objects[name] = {"emissive_map": res.emissive_png, "emissive_exr": res.emissive_exr, "preview": res.preview_png,
-                             "metadata": res.metadata, "qa": res.qa}
+                             "uv_layer": info.get("uv_layer"), "metadata": res.metadata, "qa": res.qa}
             self.log.info(f"[{name}] wrote {os.path.basename(res.emissive_png or res.emissive_exr)} "
                           f"({res.metadata['non_zero_pixel_percentage']}% non-zero, {res.qa['black_fraction']:.1%} black)")
         first = next(iter(objects.values()))
@@ -383,9 +480,11 @@ class Pipeline:
                 result["generation"] = {"backend": gen.get("backend"), "model": gen.get("model"),
                                         "usage": gen.get("usage"), "estimated_cost_usd": gen.get("estimated_cost_usd")}
         if cfg.glb_output:
-            with stage("Export GLB with emissive map", self.log):
-                info = self.export_glb(os.path.join(self.output_dir, f"{result['asset_id']}_emissive.png"), cfg.glb_output)
+            n = len(result["outputs"]["objects"])
+            with stage(f"Export GLB with emissive map{'s' if n > 1 else ''} ({n} object{'s' if n > 1 else ''})", self.log):
+                info = self.export_result_glb(result, cfg.glb_output)
             result["outputs"]["glb"] = info["output"]
+            result["glb_export"] = {k: v for k, v in info.items() if k != "output"}
         result["execution_time_seconds"] = round(time.time() - t0, 1)
         if write_result:
             write_json(self.result_path, result)
