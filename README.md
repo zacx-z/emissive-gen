@@ -160,6 +160,18 @@ whole Blender/bake/post chain can be exercised offline:
 emissive run examples/assets/test_pod.glb --backend mock --view-res 512 --texture-resolution 1024 --output-dir /tmp/pod
 ```
 
+## Agent skill
+
+`skills/emissive-glb/` is a drop-in agent skill (SKILL.md + a stdlib GLB verifier) that wraps the GLB→GLB
+workflow: install, run `emissive glb NO_EMISSIVE.glb -o OUT.glb --map-out OUT.png`, verify, report cost/QA,
+plus the prompt recipes and known limits. Install it for an agent with:
+
+```bash
+cp -R skills/emissive-glb ~/.pi/agent/skills/     # pi
+cp -R skills/emissive-glb ~/.agents/skills/       # other agents
+python3 skills/emissive-glb/scripts/check_glb_emissive.py out/asset_emissive.glb --expect-strength 3
+```
+
 ## Key options
 
 | Option | Default | Description |
