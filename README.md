@@ -107,6 +107,31 @@ Hosted models tend to be generous with glow: `--density sparse` produces the mos
 surface. The model also likes rim-lighting the silhouette edge, which after reprojection reads as glowing
 edges on the mesh.
 
+**Per-view planning** (`--no-view-plan` disables it): before generating a view, a cheap vision model
+(`--gemini-planner-model`, default `gemini-3.5-flash-lite`) is asked what in *that view* should emit light
+("glowing screen in the upper centre, backlit buttons on the shelf below"). Its answer goes into the image
+prompt, and a view it calls `NONE` — a blank back panel, a plain underside — is skipped entirely (emissive
+pass = black, no image call). This is what keeps hosted models from decorating plain surfaces, and it saves
+most of the cost on assets with only one or two interesting sides. The planner is a small text model, so a
+sentence or two of judgement remains with the image model.
+
+**Cost.** Each call's `usageMetadata` is summed into `gen/generation.json` (`usage`,
+`estimated_cost_usd` for models in `GEMINI_PRICING`) and `result.json` (`generation`). Typical 1K-view
+prices on the paid tier are ≈ US$0.04–0.07 per generated view for Flash-image models and ≈ US$0.13 for
+Nano Banana Pro, plus cents for the planning calls.
+
+### Attaching the map to the asset (GLB)
+
+```bash
+emissive run asset.glb ... --glb-output out/asset_emissive.glb --emission-strength 3
+# or, on an existing output dir:
+emissive export-glb asset.glb --emissive out/asset_emissive.png --output out/asset_emissive.glb --strength 3
+```
+
+The source asset is imported, every material's Principled BSDF gets the emissive map wired into Emission
+Color (same UVs) with `KHR_materials_emissive_strength`, and all textures are embedded so the GLB is
+self-contained. The 16-bit pipeline PNG is down-converted to 8-bit sRGB for the glTF `emissiveTexture`.
+
 ### No GPU? Try the mock backend
 
 `--backend mock` paints synthetic neon strokes on the albedo views instead of calling ComfyUI, so the
@@ -126,6 +151,9 @@ emissive run examples/assets/test_pod.glb --backend mock --view-res 512 --textur
 | `--uv-mode keep\|smart\|force` | `smart` | Smart UV Project when UVs are missing |
 | `--backend comfy\|gemini\|mock` | `comfy` | Generation backend (`gemini` = hosted Nano Banana models, needs `GEMINI_API_KEY`) |
 | `--gemini-model`, `--gemini-mode emissive\|repaint`, `--gemini-inputs` | gemini-3-pro-image-preview, emissive, color,depth,normal | Gemini backend |
+| `--no-view-plan`, `--gemini-planner-model` | plan on, gemini-3.5-flash-lite | Per-view "what emits light here" planning call (skips views with nothing to light) |
+| `--max-spill`, `--min-iou`, `--no-consistency`, `--no-silhouette-mask` | 0.15, 0.6, consistency on, mask on | Framing check / retry, cross-view style reference |
+| `--glb-output PATH`, `--emission-strength` | –, 3.0 | Also export a GLB with the emissive map attached |
 | `--comfy-url` | `http://127.0.0.1:8188` | ComfyUI API |
 | `--checkpoint`, `--controlnet`, `--model-family sdxl\|flux` | SDXL defaults | Model files present on the server |
 | `--controlnet-strength` | 0.85 | Depth ControlNet strength |
@@ -141,6 +169,8 @@ emissive run examples/assets/test_pod.glb --backend mock --view-res 512 --textur
 | `--normalize`, `--png-encoding srgb\|linear`, `--formats png16,exr` | off, srgb, both | Export |
 | `--seam-blend R` | 0 | Feather glowing UV seams (pull both sides toward their mean) when `seam_variance` is high |
 | `--spec spec.json` | – | Load the design §6.1 input specification; flags override it |
+
+Subcommands: `doctor`, `run`, `render`, `generate`, `bake`, `post`, `export-glb`, `graph`, `batch`.
 
 Environment: `BLENDER_PATH` (Blender executable), `COMFY_URL` (default ComfyUI URL), `GEMINI_API_KEY` (or `GOOGLE_API_KEY`). Requests to a
 loopback ComfyUI bypass system HTTP proxies; set `EMISSIVE_TRUST_ENV=1` to force proxy use.
@@ -172,12 +202,14 @@ violations appear in `warnings`.
 
 ```
 src/emissive_gen/
-  cli.py               argparse CLI (doctor / run / render / generate / bake / post / batch / graph)
+  cli.py               argparse CLI (doctor / run / render / generate / bake / post / export-glb / graph / batch)
   config.py            PipelineConfig + §6.1 spec loading
   pipeline.py          orchestrator (stage sequencing, working-directory contracts, result.json)
   blender.py           locates Blender, runs the bpy scripts headless with streamed logs
   blender/render_rig.py   Stage 1 (bpy)      blender/bake_engine.py  Stage 4 (bpy)
   blender/_bl_common.py   shared bpy helpers  blender/make_test_asset.py  sample asset
+  blender/export_glb.py   --glb-output: emissive map onto the materials, KHR_materials_emissive_strength
+  gemini.py            hosted Gemini ("Nano Banana") backend: requests, per-view planning, framing retry, cost
   comfy/client.py      ComfyUI REST + WebSocket client (upload, queue, progress, history, download)
   comfy/graph_builder.py  graph synthesis + validation against /object_info
   comfy/backends.py    ComfyBackend, MockBackend (offline)

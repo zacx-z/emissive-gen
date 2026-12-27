@@ -169,3 +169,60 @@ def test_preflight_lists_models(monkeypatch):
     assert be.preflight() == []
     be = G.GeminiBackend(client, G.GeminiParams(model="nope"))
     assert any("not listed" in p for p in be.preflight())
+
+
+def test_usage_accumulation_and_cost():
+    u1 = {"promptTokenCount": 1000, "candidatesTokenCount": 1200, "candidatesTokensDetails": [{"modality": "IMAGE", "tokenCount": 1100}]}
+    u2 = {"promptTokenCount": 500, "candidatesTokenCount": 1300}
+    total = G.add_usage(u1, u2)
+    assert total["images"] == 2 and total["promptTokenCount"] == 1500 and total["candidatesTokenCount"] == 2500
+    cost = G.estimate_cost(total, "gemini-2.5-flash-image")
+    assert cost == pytest.approx(2 * 0.039 + 1500 * 0.30 / 1e6)
+    assert G.estimate_cost(total, "some-unpriced-model") is None
+
+
+def test_instruction_mentions_plan():
+    be = G.GeminiBackend(G.GeminiClient("k"), G.GeminiParams(mode="emissive"), density="moderate")
+    text = be._instruction("neon", None, [], plan_text="glowing screen in the centre")
+    assert "draw only these" in text and "glowing screen in the centre" in text
+
+
+def test_planner_none_skips_image_call(tmp_path):
+    class FakeClient:
+        def generate_text(self, model, prompt, images=()):
+            return "NONE", {"promptTokenCount": 900, "candidatesTokenCount": 2}
+
+        def generate_image(self, *a, **k):
+            raise AssertionError("image model must not be called when the planner says NONE")
+
+    color = tmp_path / "front_color.png"
+    from emissive_gen.imageio import write_png8
+    write_png8(str(color), np.zeros((16, 16, 3), dtype=np.float32))
+    view = ViewInputs(name="front", color_png=str(color), depth_png=None, normal_png=None, depth_exr=None)
+    be = G.GeminiBackend(FakeClient(), G.GeminiParams())
+    res = be.generate(view, str(tmp_path / "gen"), "prompt", None, None, 0)
+    assert res.direct and res.info["skipped"] == "no emissive elements in view"
+    from emissive_gen.imageio import read_png
+    assert read_png(res.raw_png).max() == 0.0
+
+
+def test_planner_element_list_reaches_instruction(tmp_path):
+    calls = {}
+
+    class FakeClient:
+        def generate_text(self, model, prompt, images=()):
+            return "backlit buttons on the shelf", {"promptTokenCount": 800}
+
+        def generate_image(self, prompt, images, aspect_ratio="1:1", image_size=None, temperature=None):
+            calls["prompt"] = prompt
+            return _png_bytes(np.zeros((16, 16, 3), dtype=np.float32)), None, {"promptTokenCount": 1000}
+
+    from emissive_gen.imageio import write_png8
+    color = tmp_path / "front_color.png"
+    write_png8(str(color), np.zeros((16, 16, 3), dtype=np.float32))
+    view = ViewInputs(name="front", color_png=str(color), depth_png=None, normal_png=None, depth_exr=None)
+    be = G.GeminiBackend(FakeClient(), G.GeminiParams(), density="moderate")
+    res = be.generate(view, str(tmp_path / "gen"), "prompt", None, None, 0)
+    assert "backlit buttons on the shelf" in calls["prompt"] and "draw only these" in calls["prompt"]
+    assert res.info["plan"] == "backlit buttons on the shelf"
+    assert res.info["usage"]["images"] == 1

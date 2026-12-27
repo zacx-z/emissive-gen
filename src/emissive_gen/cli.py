@@ -70,6 +70,9 @@ def _add_generate(p: argparse.ArgumentParser) -> None:
     g.add_argument("--min-iou", type=float, default=None, help="repaint mode: silhouette IoU below which the view is retried (default 0.6)")
     g.add_argument("--max-spill", type=float, default=None, help="emissive mode: allowed fraction of glow outside the silhouette (default 0.5)")
     g.add_argument("--no-silhouette-mask", action="store_true", help="Do not restrict per-view glow to the object silhouette")
+    g.add_argument("--no-view-plan", action="store_true",
+                   help="Gemini: skip the per-view vision planning call (it decides which views have anything to light)")
+    g.add_argument("--gemini-planner-model", default=None, help="Text/vision model for the planning call (default gemini-2.5-flash)")
     g.add_argument("--no-consistency", action="store_true",
                    help="Gemini: do not use the first generated view as a style reference for the remaining views")
     g.add_argument("--gemini-key-file", default=None, help="File containing the Gemini API key (e.g. .gemini_key)")
@@ -132,6 +135,10 @@ def _add_post(p: argparse.ArgumentParser) -> None:
     g.add_argument("--min-black-fraction", type=float, default=None, help="QA threshold (default 0.7)")
     g.add_argument("--seam-variance-threshold", type=float, default=None)
     g.add_argument("--no-preview", action="store_true")
+    g.add_argument("--glb-output", default=None,
+                   help="Also export a GLB of the source asset with the emissive map attached (e.g. out/asset_emissive.glb)")
+    g.add_argument("--emission-strength", type=float, default=None,
+                   help="glTF emissive strength written by --glb-output (default 3.0)")
 
 
 def _add_spec(p: argparse.ArgumentParser) -> None:
@@ -183,12 +190,16 @@ def config_from_args(args: argparse.Namespace, sub: str) -> PipelineConfig:
         gem["min_iou"] = d["min_iou"]
     if d.get("max_spill") is not None:
         gem["max_spill"] = d["max_spill"]
+    if d.get("gemini_planner_model") is not None:
+        gem["planner_model"] = d["gemini_planner_model"]
     if gem:
         overrides["gemini"] = gem
     if d.get("no_silhouette_mask"):
         overrides["silhouette_mask"] = False
     if d.get("no_consistency"):
         overrides["gemini_consistency"] = False
+    if d.get("no_view_plan"):
+        overrides["gemini_plan"] = False
     if d.get("gemini_key_file"):
         with open(d["gemini_key_file"], "r", encoding="utf-8") as fh:
             overrides["gemini_api_key"] = fh.read().strip()
@@ -221,7 +232,7 @@ def config_from_args(args: argparse.Namespace, sub: str) -> PipelineConfig:
         post["preview"] = False
     if post:
         overrides["post"] = post
-    for k in ("blender", "asset_id", "log_file", "output_dir", "work_dir"):
+    for k in ("blender", "asset_id", "log_file", "output_dir", "work_dir", "glb_output", "emission_strength"):
         if d.get(k) is not None:
             overrides[k] = d[k]
     if d.get("no_factory_startup"):
@@ -235,7 +246,7 @@ def config_from_args(args: argparse.Namespace, sub: str) -> PipelineConfig:
         cfg = PipelineConfig(**overrides)
     if d.get("input"):
         cfg.input = d["input"]
-    if not cfg.input and sub in ("run", "render", "bake", "generate"):
+    if not cfg.input and sub in ("run", "render", "bake", "generate", "post", "export-glb"):
         # fall back to the input recorded in rig.json
         rig = os.path.join(os.path.abspath(cfg.work_dir), "rig.json")
         if os.path.exists(rig):
@@ -305,10 +316,23 @@ def cmd_bake(args) -> int:
 def cmd_post(args) -> int:
     def run(p):
         res = p.post()
+        if p.cfg.glb_output:
+            info = p.export_glb(os.path.join(p.output_dir, f"{res['asset_id']}_emissive.png"), p.cfg.glb_output)
+            res["outputs"]["glb"] = info["output"]
         from .util import write_json
         write_json(p.result_path, res)
         return res
     return _stage_command(args, run)
+
+
+def cmd_export_glb(args) -> int:
+    _work_dir_default(args)
+    cfg = config_from_args(args, "export-glb")
+    setup_logging(args.verbose, cfg.log_file)
+    out = Pipeline(cfg).export_glb(args.emissive, args.output, args.strength)
+    if args.json:
+        print(json.dumps(out, indent=2))
+    return 0
 
 
 def cmd_graph(args) -> int:
@@ -392,6 +416,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_bake)
     p = parent_stage("post", "Stage 5: mask, bleed, export 16-bit PNG / EXR, QA (needs bake/bake.json)", False, _add_post)
     p.set_defaults(func=cmd_post)
+
+    p = sub.add_parser("export-glb", help="Attach an emissive map to a GLB's materials and export a self-contained GLB")
+    _add_common(p)
+    _add_render(p)
+    p.add_argument("input", help="source 3D asset (.glb/.gltf/.fbx/...)")
+    p.add_argument("--emissive", default=None, help="emissive map PNG (default: the *_emissive.png in --output-dir)")
+    p.add_argument("--output", default=None, help="output GLB (default: <output-dir>/<asset>_emissive.glb)")
+    p.add_argument("--strength", type=float, default=None, help="glTF emissive strength (default 3.0)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_export_glb)
 
     p = sub.add_parser("doctor", help="Check Blender, Python deps, ComfyUI connectivity, nodes and model files")
     _add_common(p)

@@ -35,7 +35,7 @@ Draw the glowing, light-emitting elements that should exist on this object and o
 The object's silhouette is exactly the non-black area of image 1: ALL glow must stay INSIDE that outline, attached to the object's own parts - never floating in the background, never beyond the outline, and never re-scaling or shifting the object.
 Everything that does not emit light must be pure black (RGB 0, 0, 0): the surface itself, the background, everything. Only the light sources and their soft local light falloff may be visible.
 Style: {prompt}. Density: {density}.
-{style_sentence}{negative_sentence}Rules: place glow along the object's panel lines, seams, vents, apertures and machinery so it reads as part of the object (for example a strip of light on a recessed slot, lights on the ends of a part, a glowing seam along an edge). Use saturated neon colours with a bright core and soft falloff. No environment lighting, no shadows, no reflections, no text."""
+{style_sentence}{plan_sentence}{negative_sentence}Rules: only light elements that actually exist in THIS view as shown by image 1 (for example a strip of light in a recessed slot, lights at the ends of a part, a glowing seam along an edge, an illuminated screen, sign or button that is already there). NEVER invent a screen, marquee, sign, logo, button or panel where image 1 shows a plain surface. A view that shows only plain panels - a blank back, side or underside - must come back completely black. Use saturated neon colours with a bright core and soft falloff. No environment lighting, no shadows, no reflections, no text."""
 
 REPAINT_INSTRUCTION = """You are adding EMISSIVE (glow) elements to a 3D game asset photographed with an orthographic camera on a black background.
 Image 1 is the object's unlit base colour. Image 2 is its depth map (brighter = closer). Image 3 is its surface normal map.
@@ -48,8 +48,12 @@ RETRY_SUFFIX = ("\n\nIMPORTANT: your previous attempt was rejected ({reason}). "
                 "This time keep image 1's object outline, position and scale pixel-identical and put ALL glow strictly inside that outline, "
                 "attached to the object's own parts; everything else must be pure black.")
 
-STYLE_SENTENCE = ("Image {n} is a STYLE REFERENCE: match its colour palette, glow style and motifs, but do not copy its framing or content.\n")
-STYLE_SENTENCE_MULTI = ("Images {a}-{b} are STYLE REFERENCES: match their colour palette, glow style and motifs, but do not copy their framing or content.\n")
+STYLE_SENTENCE = ("Image {n} is a STYLE REFERENCE for this object's glow: match its colour palette and glow technique, "
+                  "but do not copy its layout, shapes or content - in particular never repeat a screen, sign or panel from it "
+                  "onto a surface of image 1 that does not have one.\n")
+STYLE_SENTENCE_MULTI = ("Images {a}-{b} are STYLE REFERENCES for this object's glow: match their colour palette and glow technique, "
+                        "but do not copy their layout, shapes or content - in particular never repeat a screen, sign or panel from them "
+                        "onto a surface of image 1 that does not have one.\n")
 NEGATIVE_SENTENCE = "Avoid: {negative}.\n"
 
 
@@ -68,6 +72,8 @@ class GeminiParams:
     max_retries: int = 3
     min_iou: float = 0.6                        # repaint mode: silhouette IoU below this triggers a retry
     max_spill: float = 0.15                     # emissive mode: fraction of glow outside the object silhouette
+    plan: bool = True                           # emissive mode: ask a vision model what emits light in each view first
+    planner_model: str = "gemini-3.5-flash-lite"     # cheap text/vision model used for the per-view planning call
 
 
 KEY_FILE_NAME = ".gemini_key"
@@ -160,6 +166,22 @@ class GeminiClient:
         js = self._request("POST", f"models/{self.model}:generateContent", data=json.dumps(body))
         return self.parse_response(js)
 
+    def generate_text(self, model: str, prompt: str, images: Sequence[Tuple[bytes, str]] = ()) -> Tuple[str, dict]:
+        """Single text response (used for the per-view planning call)."""
+        parts: List[dict] = [{"text": prompt}]
+        for data, mime in images:
+            parts.append({"inlineData": {"mimeType": mime, "data": base64.b64encode(data).decode("ascii")}})
+        body = {"contents": [{"role": "user", "parts": parts}],
+                "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256}}
+        js = self._request("POST", f"models/{model}:generateContent", data=json.dumps(body))
+        cands = js.get("candidates") or []
+        text = ""
+        if cands:
+            for p in (cands[0].get("content") or {}).get("parts") or []:
+                if p.get("text"):
+                    text += p["text"]
+        return text.strip(), js.get("usageMetadata", {})
+
     @staticmethod
     def parse_response(js: dict) -> Tuple[bytes, Optional[str], dict]:
         cands = js.get("candidates") or []
@@ -180,6 +202,13 @@ class GeminiClient:
         return image_bytes, text, js.get("usageMetadata", {})
 
 
+PLAN_INSTRUCTION = """You are planning an emissive (glow) texture pass for the 3D asset shown in this unlit orthographic render.
+Look at THIS view only and list the parts that are light-emitting or are plausible places for lights given the geometry and decoration you can actually see: screens/displays, signs/marquees, lamps, LEDs, indicator lights, backlit buttons, illuminated slots or vents, glowing seams at real edges or recesses.
+Be strict and literal: plain flat surfaces with no feature of their own (a blank back panel, a plain underside plate, a plain side sheet) have NOTHING to light. Never invent a screen, sign, logo, button or control panel that this view does not show.
+If nothing here should emit light, reply with exactly: NONE
+Otherwise reply with one short line naming the elements and roughly where they are (for example "glowing screen in the upper centre, backlit buttons on the shelf below"). No other text."""
+
+
 class GeminiBackend:
     name = "gemini"
 
@@ -198,7 +227,8 @@ class GeminiBackend:
             problems.append(f"model '{self.params.model}' not listed for this key. Image models available: {available}")
         return problems
 
-    def _instruction(self, prompt: str, negative: Optional[str], style_refs: Sequence[str], retry_reason: Optional[str] = None) -> str:
+    def _instruction(self, prompt: str, negative: Optional[str], style_refs: Sequence[str],
+                     retry_reason: Optional[str] = None, plan_text: Optional[str] = None) -> str:
         tmpl = DIRECT_INSTRUCTION if self.params.mode == "emissive" else REPAINT_INSTRUCTION
         n = len(self.params.inputs)
         if len(style_refs) == 1:
@@ -207,8 +237,10 @@ class GeminiBackend:
             style_sentence = STYLE_SENTENCE_MULTI.format(a=n + 1, b=n + len(style_refs))
         else:
             style_sentence = ""
+        plan_sentence = f"Elements that emit light in THIS view (draw only these): {plan_text}.\n" if plan_text else ""
         text = tmpl.format(prompt=prompt, density=self.density, style_sentence=style_sentence,
-                           negative_sentence=NEGATIVE_SENTENCE.format(negative=negative) if negative else "")
+                           negative_sentence=NEGATIVE_SENTENCE.format(negative=negative) if negative else "",
+                           plan_sentence=plan_sentence)
         return text + RETRY_SUFFIX.format(reason=retry_reason or "misaligned") if retry_reason else text
 
     @staticmethod
@@ -251,12 +283,35 @@ class GeminiBackend:
         t0 = time.time()
         style_refs = [style_ref] if isinstance(style_ref, str) else list(style_ref or [])
         style_refs = [r for r in style_refs if r]
+        plan_text, plan_usage = None, {}
+        if self.params.plan and self.params.mode == "emissive" and view.color_png and os.path.exists(view.color_png):
+            try:
+                plan_text, plan_usage = self.client.generate_text(
+                    self.params.planner_model, PLAN_INSTRUCTION, [self._read(view.color_png)])
+            except GeminiError as exc:
+                logger.warning(f"[{view.name}] view planning failed ({exc}); generating without it")
+        if plan_text and plan_text.strip().upper().startswith("NONE"):
+            # nothing in this view should emit light: no image call, emissive pass is pure black
+            h, w = read_png(view.color_png).shape[:2] if view.color_png and os.path.exists(view.color_png) else (1024, 1024)
+            raw = np.zeros((h, w, 3), dtype=np.float32)
+            raw_png = write_png8(os.path.join(out_dir, f"{view.name}_raw.png"), raw)
+            logger.info(f"   [{view.name}] nothing to light in this view -> black pass (skipped image call)")
+            if on_progress:
+                on_progress(1, 1, view.name)
+            return GenerationResult(view.name, raw_png, None, time.time() - t0, None,
+                                    {"backend": "gemini", "model": self.params.model, "skipped": "no emissive elements in view",
+                                     "plan": plan_text, "planner": self.params.planner_model, "planner_usage": plan_usage,
+                                     "usage": {}, "model_text": None}, direct=True)
+        if plan_text:
+            logger.info(f"   [{view.name}] plan: {plan_text[:140]}")
         images = self._images(view, style_refs)
         retry_reason = None
+        attempts: List[dict] = []
         for attempt in range(2):
-            text = self._instruction(prompt, negative, style_refs, retry_reason)
+            text = self._instruction(prompt, negative, style_refs, retry_reason, plan_text if attempt == 0 else None)
             png, model_text, usage = self.client.generate_image(text, images, self.params.aspect_ratio, self.params.image_size,
                                                                  self.params.temperature)
+            attempts.append(dict(usage or {}))
             raw_png = write_png8(os.path.join(out_dir, f"{view.name}_raw.png"), read_png_bytes(png))
             raw = read_png(raw_png)
             metric, score = self._framing_score(raw, view)
@@ -269,10 +324,55 @@ class GeminiBackend:
                             else f"the object's silhouette changed (IoU {score:.2f})")
         if on_progress:
             on_progress(1, 1, view.name)
+        usage_total = add_usage(*attempts)
         return GenerationResult(view.name, raw_png, None, time.time() - t0, None,
                                 {"backend": "gemini", "model": self.params.model, "framing_metric": metric, "framing_score": round(score, 4),
-                                 "framing_ok": bool(ok), "usage": usage, "model_text": model_text},
+                                 "framing_ok": bool(ok), "usage": usage_total, "usage_attempts": attempts, "model_text": model_text,
+                                 "plan": plan_text, "planner": self.params.planner_model, "planner_usage": plan_usage},
                                 direct=self.params.mode == "emissive")
+
+
+# Published paid-tier list prices, USD, used only for the cost estimate.
+# "image" is the per-generated-image price at the default 1K/2K output size; "input_per_m" is the
+# price per 1M input tokens (text and reference images). Models not listed are left unpriced.
+GEMINI_PRICING = {
+    "gemini-2.5-flash-image": {"input_per_m": 0.30, "image": 0.039},
+    "gemini-3-pro-image-preview": {"input_per_m": 2.00, "image": 0.134},
+    "gemini-3-pro-image": {"input_per_m": 2.00, "image": 0.134},
+}
+
+
+def add_usage(*usages: dict) -> dict:
+    """Sum usageMetadata dicts across API calls (numeric fields only, nested details merged)."""
+    out: dict = {"images": len([u for u in usages if u])}
+    for u in usages:
+        for k, v in (u or {}).items():
+            if isinstance(v, (int, float)):
+                out[k] = out.get(k, 0) + v
+            elif isinstance(v, list):
+                merged = {d.get("modality", str(i)): {kk: vv for kk, vv in d.items() if isinstance(vv, (int, float))}
+                          for i, d in enumerate(out.get(k, []))}
+                for i, d in enumerate(v):
+                    cur = merged.setdefault(d.get("modality", str(i)), {})
+                    for kk, vv in d.items():
+                        if isinstance(vv, (int, float)):
+                            cur[kk] = cur.get(kk, 0) + vv
+                out[k] = [dict(modality=m, **v) for m, v in merged.items()]
+    return out
+
+
+def estimate_cost(usage: dict, model: str) -> Optional[float]:
+    """Approximate USD cost for summed usageMetadata of a model (None if the model is unpriced).
+
+    ``images`` (or ``candidateCount``) counts generated images; each is billed at the per-image
+    price, plus input tokens at the input rate.
+    """
+    price = GEMINI_PRICING.get(model)
+    if not price or not usage:
+        return None
+    prompt = usage.get("promptTokenCount", 0) or 0
+    images = usage.get("images", 0) or usage.get("candidateCount", 0) or 0
+    return images * price["image"] + prompt * price["input_per_m"] / 1e6
 
 
 def read_png_bytes(data: bytes) -> np.ndarray:

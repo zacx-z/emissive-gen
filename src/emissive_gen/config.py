@@ -38,6 +38,8 @@ class PipelineConfig:
     padding: float = 1.08
     uv_mode: str = "smart"                        # keep | smart | force
     uv_layer: Optional[str] = None
+    glb_output: Optional[str] = None              # --glb-output: also export a GLB with the emissive map attached
+    emission_strength: float = 3.0                # glTF KHR_materials_emissive_strength for --glb-output
     engine: str = "CYCLES"
     device: str = "CPU"
     passes: str = "color,depth,normal,id"
@@ -55,7 +57,8 @@ class PipelineConfig:
     gemini_api_key: Optional[str] = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     gemini_base_url: str = GEMINI_DEFAULT_BASE_URL
     silhouette_mask: bool = True                  # restrict per-view glow to the object silhouette (depth pass)
-    gemini_consistency: bool = True               # pass the first generated view's emissive pass as a style reference to later views
+    gemini_consistency: bool = True
+    gemini_plan: bool = True                      # per-view vision planning call (skip views with nothing to light)               # pass the first generated view's emissive pass as a style reference to later views
     mock_direct: bool = False                     # mock backend emits only glow on black (tests the Gemini-style path)
     prompt: str = DEFAULT_PROMPT
     negative_prompt: str = DEFAULT_NEGATIVE_PROMPT

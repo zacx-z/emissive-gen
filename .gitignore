@@ -12,3 +12,4 @@ batch_out/
 .pytest_cache/
 .gemini_key
 .env
+out/

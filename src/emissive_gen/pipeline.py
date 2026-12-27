@@ -14,13 +14,14 @@ sub-processes and exchanges data through the working directory::
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 import time
 from typing import Any, Dict, Optional, Sequence
 
 from . import __version__
-from .blender import find_blender, blender_version, run_blender
+from .blender import BlenderError, blender_version, find_blender, run_blender
 from .comfy.backends import ComfyBackend, GenerationBackend, MockBackend, ViewInputs
 from .comfy.client import ComfyClient, ComfyUIError
 from .gemini import GeminiBackend, GeminiClient, GeminiError, silhouette_from_depth
@@ -219,8 +220,59 @@ class Pipeline:
                              "prompt_id": gen.prompt_id, "direct": gen.direct, "info": gen.info}
             self.log.info(f"   [{name}] emissive: {stats['nonzero_fraction']:.1%} non-black, extraction in {time.time() - t0:.1f}s")
         write_json(self.manifest_path, manifest)
-        write_json(os.path.join(self.gen_dir, "generation.json"), {"backend": backend.name, "prompt": prompt, "views": results})
+        summary = self._usage_summary(results)
+        write_json(os.path.join(self.gen_dir, "generation.json"),
+                   {"backend": backend.name, "prompt": prompt, "views": results, **summary})
         return results
+
+    def _usage_summary(self, results: dict) -> dict:
+        """Total token usage (and list-price cost estimate when the model's price is known) across views."""
+        from .gemini import add_usage, estimate_cost
+        infos = [r.get("info") or {} for r in results.values()]
+        usages = [i.get("usage") for i in infos if i.get("usage")]
+        if not usages:
+            return {}
+        usage = add_usage(*usages)
+        model = next((i.get("model") for i in infos if i.get("model")), None)
+        cost = estimate_cost(usage, model) if model else None
+        self.log.info(f"   usage: {usage.get('images')} images, {usage.get('promptTokenCount', 0)} prompt tokens, "
+                      f"{usage.get('candidatesTokenCount', 0)} output tokens"
+                      + (f" (~${cost:.3f} at list price)" if cost is not None else " (model unpriced here)"))
+        return {"model": model, "usage": usage, "estimated_cost_usd": round(cost, 4) if cost is not None else None}
+
+    def export_glb(self, emissive_png: Optional[str] = None, out_glb: Optional[str] = None,
+                   strength: Optional[float] = None) -> dict:
+        """Attach the baked emissive map to the source asset's materials and export a self-contained GLB."""
+        cfg = self.cfg
+        strength = cfg.emission_strength if strength is None else strength
+        if not emissive_png:
+            found = sorted(glob.glob(os.path.join(self.output_dir, "*_emissive.png")))
+            if not found:
+                raise PipelineError(f"no emissive map in {self.output_dir}; run the pipeline first or pass --emissive")
+            emissive_png = found[0]
+        if not out_glb:
+            stem = os.path.splitext(os.path.basename(cfg.input or "asset"))[0]
+            out_glb = os.path.join(self.output_dir, f"{stem}_emissive.glb")
+        from .imageio import read_png, write_png8
+        self._ensure(self.work_dir)
+        tex8 = os.path.join(self.work_dir, "emissive_glb_8bit.png")  # glTF emissiveTexture is 8-bit sRGB
+        write_png8(tex8, read_png(emissive_png))
+        self._ensure(os.path.dirname(os.path.abspath(out_glb)))
+        report = os.path.join(self.work_dir, "export_glb.json")
+        if os.path.exists(report):
+            os.remove(report)
+        args = ["--input", os.path.abspath(cfg.input), "--emissive", tex8, "--output", os.path.abspath(out_glb),
+                "--strength", str(strength), "--report", report]
+        if cfg.uv_layer:
+            args += ["--uv-layer", cfg.uv_layer]
+        run_blender("export_glb", args, blender=cfg.blender, factory_startup=cfg.factory_startup,
+                    log_path=self._blender_log("export_glb"))
+        if not os.path.exists(report):
+            raise BlenderError("GLB export produced no report; see the export_glb Blender log")
+        with open(report, "r", encoding="utf-8") as fh:
+            info = json.load(fh)
+        self.log.info(f"   GLB: {out_glb} ({info['bytes'] / 1e6:.2f} MB, emissive strength {strength})")
+        return info
 
     def _reference_copy(self, emissive_png16: str, view_name: str) -> str:
         """8-bit sRGB copy of an emissive pass, usable as an image-model reference."""
@@ -322,6 +374,17 @@ class Pipeline:
                 self.bake()
         with stage("Stage 5/5  post-processing & export", self.log):
             result = self.post()
+        gen_json = os.path.join(self.gen_dir, "generation.json")
+        if os.path.exists(gen_json):
+            with open(gen_json, "r", encoding="utf-8") as fh:
+                gen = json.load(fh)
+            if gen.get("usage"):
+                result["generation"] = {"backend": gen.get("backend"), "model": gen.get("model"),
+                                        "usage": gen.get("usage"), "estimated_cost_usd": gen.get("estimated_cost_usd")}
+        if cfg.glb_output:
+            with stage("Export GLB with emissive map", self.log):
+                info = self.export_glb(os.path.join(self.output_dir, f"{result['asset_id']}_emissive.png"), cfg.glb_output)
+            result["outputs"]["glb"] = info["output"]
         result["execution_time_seconds"] = round(time.time() - t0, 1)
         if write_result:
             write_json(self.result_path, result)

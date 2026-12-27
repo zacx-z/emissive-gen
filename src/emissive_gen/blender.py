@@ -16,6 +16,7 @@ SCRIPTS = {
     "render": "render_rig.py",
     "bake": "bake_engine.py",
     "make_test_asset": "make_test_asset.py",
+    "export_glb": "export_glb.py",
 }
 
 _MAC_CANDIDATES = [
@@ -107,6 +108,7 @@ def run_blender(script: str, args: List[str], blender: Optional[str] = None, fac
     finally:
         if log_fh:
             log_fh.close()
-    if proc.returncode != 0:
+    if proc.returncode != 0 or any("Traceback (most recent call last)" in line for line in tail):
+        # Blender can exit 0 after an unhandled Python exception in --background mode
         raise BlenderError(f"Blender script {script} failed (exit {proc.returncode}):\n" + "\n".join(tail))
     return proc
